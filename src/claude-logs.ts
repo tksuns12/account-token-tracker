@@ -256,8 +256,69 @@ function readNewLines(
   }
 }
 
+function getOrcaDataDirs(): string[] {
+  const home = os.homedir()
+  if (process.platform === 'darwin') {
+    return [path.join(home, 'Library', 'Application Support', 'orca')]
+  }
+  if (process.platform === 'win32') {
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming')
+    return [path.join(appData, 'orca')]
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config')
+  return [path.join(xdg, 'orca'), path.join(home, '.local', 'share', 'orca')]
+}
+
+function canonicalDir(dirPath: string): string {
+  try {
+    return fs.realpathSync(dirPath)
+  } catch {
+    return path.resolve(dirPath)
+  }
+}
+
+export function discoverClaudeProjectsDirs(): Array<{ tag: string; dirPath: string }> {
+  const home = os.homedir()
+  const candidates: Array<{ tag: string; dirPath: string }> = [
+    { tag: '', dirPath: path.join(home, '.claude', 'projects') }
+  ]
+
+  const envConfigDir = process.env.CLAUDE_CONFIG_DIR?.trim()
+  if (envConfigDir) {
+    candidates.push({ tag: 'env-claude', dirPath: path.join(envConfigDir, 'projects') })
+  }
+
+  for (const dataDir of getOrcaDataDirs()) {
+    const profilesDir = path.join(dataDir, 'claude-profiles')
+    if (!fs.existsSync(profilesDir)) continue
+    try {
+      for (const entry of fs.readdirSync(profilesDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const homeProjects = path.join(profilesDir, entry.name, 'home', 'projects')
+        const flatProjects = path.join(profilesDir, entry.name, 'projects')
+        candidates.push({ tag: `orca-claude/${entry.name}`, dirPath: homeProjects })
+        candidates.push({ tag: `orca-claude/${entry.name}`, dirPath: flatProjects })
+      }
+    } catch {
+      // Ignore unreadable Orca profiles dir
+    }
+  }
+
+  const seenReal = new Set<string>()
+  const existing: Array<{ tag: string; dirPath: string }> = []
+  for (const item of candidates) {
+    if (!fs.existsSync(item.dirPath)) continue
+    const real = canonicalDir(item.dirPath)
+    if (seenReal.has(real)) continue
+    seenReal.add(real)
+    existing.push(item)
+  }
+  return existing
+}
+
 /**
- * Incrementally tails `~/.claude/projects` JSONL files by byte offset.
+ * Incrementally tails `~/.claude/projects`, `CLAUDE_CONFIG_DIR/projects`, and Orca managed
+ * `claude-profiles/<id>/home/projects` JSONL files by byte offset.
  * On baseline (`isBaseline: true` or empty `prevOffsets`), records file sizes with ZERO bytes read.
  * On subsequent polls, reads only newly appended bytes since the previous offset and deduplicates
  * streaming blocks across polls using `message.id` watermarks.
@@ -269,14 +330,27 @@ export function scanClaudeLocalDeltas(
   overrides?: CustomPricingOverrides,
   options?: {
     projectsDir?: string
+    projectsDirs?: string[]
     maxReadBytesPerFile?: number
     prevMessageUsage?: Record<string, MessageUsageWatermark>
   }
 ): ClaudeDeltaScanResult {
-  const projectsDir = options?.projectsDir ?? path.join(os.homedir(), '.claude', 'projects')
   const prevMessageUsage = options?.prevMessageUsage ?? {}
 
-  if (!fs.existsSync(projectsDir)) {
+  let roots: Array<{ tag: string; dirPath: string }>
+  if (options?.projectsDirs) {
+    roots = options.projectsDirs
+      .filter((d) => fs.existsSync(d))
+      .map((d, idx) => ({ tag: idx === 0 ? '' : `profile-${idx}`, dirPath: d }))
+  } else if (options?.projectsDir) {
+    roots = fs.existsSync(options.projectsDir)
+      ? [{ tag: '', dirPath: options.projectsDir }]
+      : []
+  } else {
+    roots = discoverClaudeProjectsDirs()
+  }
+
+  if (roots.length === 0) {
     return {
       nextOffsets: {},
       nextMessageUsage: prevMessageUsage,
@@ -288,8 +362,16 @@ export function scanClaudeLocalDeltas(
   }
 
   const maxBytes = options?.maxReadBytesPerFile ?? 8 * 1024 * 1024 // 8 MiB safety cap per poll
-  const files: string[] = []
-  collectJsonlFiles(projectsDir, files, 3)
+  const collected: Array<{ key: string; filePath: string }> = []
+  for (const { tag, dirPath } of roots) {
+    const found: string[] = []
+    collectJsonlFiles(dirPath, found, 3)
+    for (const filePath of found) {
+      const rel = path.relative(dirPath, filePath)
+      const key = tag ? `${tag}/${rel}` : rel
+      collected.push({ key, filePath })
+    }
+  }
 
   // Guard against historical backfill when upgrading from a state with no recorded file offsets.
   const effectiveBaseline = isBaseline || Object.keys(prevOffsets).length === 0
@@ -300,7 +382,7 @@ export function scanClaudeLocalDeltas(
   let deltaModels: Record<string, ModelTokenUsage> = {}
   const newFileCutoff = (lastPollAt ?? now) - 60_000
 
-  for (const filePath of files) {
+  for (const { key: relKey, filePath } of collected) {
     let stat: fs.Stats
     try {
       stat = fs.statSync(filePath)
@@ -308,7 +390,6 @@ export function scanClaudeLocalDeltas(
       continue
     }
 
-    const relKey = path.relative(projectsDir, filePath)
     const prevOffset = prevOffsets[relKey]
 
     if (effectiveBaseline) {
@@ -386,6 +467,6 @@ export function scanClaudeLocalDeltas(
     deltaModels,
     deltaTokens,
     deltaCostUsd,
-    hasLocalLogs: files.length > 0
+    hasLocalLogs: collected.length > 0
   }
 }

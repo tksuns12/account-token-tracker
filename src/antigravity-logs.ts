@@ -68,6 +68,7 @@ export function parseAntigravityTranscriptContent(
       model: string
       inputTokens: number
       outputTokens: number
+      cacheWrite5mTokens: number
       cacheReadTokens: number
     }
   >()
@@ -84,32 +85,44 @@ export function parseAntigravityTranscriptContent(
     }
     if (!parsed || typeof parsed !== 'object') continue
     const rec = parsed as {
+      created_at?: unknown
       timestamp?: unknown
       step_index?: unknown
       model?: unknown
       input_tokens?: unknown
       output_tokens?: unknown
       cache_read_tokens?: unknown
+      cache_write_tokens?: unknown
+      cache_creation_tokens?: unknown
     }
 
     if (sinceMs !== null) {
-      const recMs = parseTimestampMs(rec.timestamp)
+      const recMs = parseTimestampMs(rec.created_at ?? rec.timestamp)
       if (recMs !== null && recMs < sinceMs) continue
     }
 
     const model = typeof rec.model === 'string' ? rec.model.trim() : ''
     if (!model) continue
 
+    // Antigravity transcript.jsonl reports `input_tokens` exclusively of `cache_read_tokens`.
     const inputTokens = asNonNegInt(rec.input_tokens)
     const outputTokens = asNonNegInt(rec.output_tokens)
     const cacheReadTokens = asNonNegInt(rec.cache_read_tokens)
-    if (inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0) continue
+    const cacheWrite5mTokens = asNonNegInt(rec.cache_write_tokens ?? rec.cache_creation_tokens)
+    if (
+      inputTokens === 0 &&
+      outputTokens === 0 &&
+      cacheReadTokens === 0 &&
+      cacheWrite5mTokens === 0
+    ) {
+      continue
+    }
 
     const hasStep = typeof rec.step_index === 'number' && Number.isFinite(rec.step_index)
     const key = hasStep ? `${filePrefix}step-${rec.step_index}` : `anon-${++anonSeq}`
     if (hasStep && seenSteps?.has(key)) continue
 
-    byStep.set(key, { model, inputTokens, outputTokens, cacheReadTokens })
+    byStep.set(key, { model, inputTokens, outputTokens, cacheWrite5mTokens, cacheReadTokens })
   }
 
   const models: Record<string, ModelTokenUsage> = {}
@@ -120,8 +133,10 @@ export function parseAntigravityTranscriptContent(
     const bucket = (models[item.model] ??= createEmptyModelUsage())
     bucket.inputTokens += item.inputTokens
     bucket.outputTokens += item.outputTokens
+    bucket.cacheWrite5mTokens += item.cacheWrite5mTokens
     bucket.cacheReadTokens += item.cacheReadTokens
-    bucket.totalTokens += item.inputTokens + item.outputTokens + item.cacheReadTokens
+    bucket.totalTokens +=
+      item.inputTokens + item.outputTokens + item.cacheWrite5mTokens + item.cacheReadTokens
   }
 
   for (const [model, bucket] of Object.entries(models)) {

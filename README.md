@@ -42,9 +42,10 @@ Raw token counts fluctuate wildly depending on whether you run Opus vs. Sonnet v
 
 | Provider | Usage Source | Precision |
 | --- | --- | --- |
-| **Claude Code** | Incremental byte-offset tail of `~/.claude/projects/*/*.jsonl` (cross-poll `message.id` deduplication) | Exact per-model `in / out / cache_5m / cache_1h / cache_read` |
+| **Claude Code** | Incremental byte-offset tail of `~/.claude/projects`, `CLAUDE_CONFIG_DIR`, and Orca `claude-profiles` JSONL logs | Exact per-model `in / out / cache_5m / cache_1h / cache_read` |
+| **Codex** | Incremental byte-offset tail of `~/.codex/sessions`, `CODEX_HOME`, and Orca `codex-runtime-home` / `codex-accounts` rollout JSONL logs | Exact per-model uncached `in / out / cached_input` |
 | **Antigravity CLI** | Incremental tail of `~/.gemini/antigravity-cli/brain/*/…/transcript.jsonl` with bucket-aware model routing | Exact per-model `in / out / cache_read` |
-| **Codex, Gemini, Cursor, OpenCode Go, Kimi, Grok, MiniMax, ZCode, Muse** | Orca `agent.listSessions` (`history:read`) | Blended provider API estimate (customizable via `customPricingJson`) |
+| **Gemini, Cursor, OpenCode Go, Kimi, Grok, MiniMax, ZCode, Muse** | Orca `agent.listSessions` (`history:read`) | Cache-adjusted blended provider API estimate (customizable via `customPricingJson`) |
 
 ---
 

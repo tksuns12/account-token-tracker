@@ -112,12 +112,26 @@
     }
   }
 
+  function formatCachePct(pct) {
+    if (typeof pct !== 'number' || !Number.isFinite(pct)) return null
+    return `${Math.round(pct)}%`
+  }
+
   function modelColor(modelName) {
     const m = String(modelName || '').toLowerCase()
     if (m.includes('opus')) return 'var(--model-opus)'
     if (m.includes('sonnet')) return 'var(--model-sonnet)'
     if (m.includes('haiku') || m.includes('fable')) return 'var(--model-haiku)'
-    if (m.includes('gemini') || m.includes('neon') || m.includes('argon')) return 'var(--model-gemini)'
+    if (
+      m.includes('gemini') ||
+      m.includes('neon') ||
+      m.includes('argon') ||
+      m.includes('carbon') ||
+      m.includes('hydrogen') ||
+      m.includes('orchestrator')
+    ) {
+      return 'var(--model-gemini)'
+    }
     if (m.includes('gpt') || m.includes('codex') || /\bo[134]\b/.test(m)) return 'var(--model-gpt)'
     return 'var(--model-other)'
   }
@@ -165,9 +179,10 @@
         series.metricKind === 'usd'
           ? `약 ${formatUsd(series.latestMonthlyUsd)}/월`
           : `${formatTokens(series.latestTokensPerPercent)} tok/1%`
+      const cacheLabel = formatCachePct(series.latestCacheHitPercent)
       return `
         <div class="baseline-box">
-          <div>첫 기준점 확보: <strong class="num">${escapeHtml(valText)}</strong> (${escapeHtml(series.latestPeriodKey)} · Δ${escapeHtml(series.latestDeltaPercent)}%)</div>
+          <div>첫 기준점 확보: <strong class="num">${escapeHtml(valText)}</strong> (${escapeHtml(series.latestPeriodKey)} · Δ${escapeHtml(series.latestDeltaPercent)}%${cacheLabel ? ` · 캐시 ${escapeHtml(cacheLabel)}` : ''})</div>
           <div>다음 ${series.periodType === 'week' ? '주' : '월'} 데이터가 누적되면 기준선 대비 추이 그래프가 표시됩니다.</div>
           ${p && p.topModelsSummary && p.topModelsSummary !== '-' ? `<div>주요 모델: ${escapeHtml(p.topModelsSummary)}</div>` : ''}
         </div>
@@ -257,6 +272,7 @@
     const activeValText = useUsd
       ? `${formatUsd(activePoint.monthlyUsd)}/월 (${formatUsd(activePoint.usdPerPercent)}/1%)`
       : `${formatTokens(activePoint.tokensPerPercent)} tok/1%`
+    const activeCacheLabel = formatCachePct(activePoint.cacheHitPercent)
 
     return `
       <div class="chart-box">
@@ -270,27 +286,35 @@
           ${labelsSvg}
         </svg>
         <div class="chart-caption num">
-          <span>${escapeHtml(activePoint.periodKey)} · Δ+${escapeHtml(activePoint.deltaPercent)}%</span>
+          <span>${escapeHtml(activePoint.periodKey)} · Δ+${escapeHtml(activePoint.deltaPercent)}%${activeCacheLabel ? ` · 캐시 ${escapeHtml(activeCacheLabel)}` : ''}</span>
           <span>${escapeHtml(activeValText)}</span>
         </div>
       </div>
     `
   }
 
-  function renderModelMix(breakdown) {
+  function renderModelMix(breakdown, accCacheInfo) {
     if (!Array.isArray(breakdown) || breakdown.length === 0) return ''
     const top = breakdown.slice(0, 4)
     const segments = top
       .map((m) => {
         const pct = Math.max(2, m.sharePercent)
-        const title = `${m.shortName}: ${formatUsd(m.costUsd)} (${Math.round(m.sharePercent)}%) · In ${formatTokens(m.inputTokens)} / Out ${formatTokens(m.outputTokens)} / CacheR ${formatTokens(m.cacheReadTokens)}`
+        const cachePart =
+          typeof m.cacheHitPercent === 'number'
+            ? ` · 캐시 ${Math.round(m.cacheHitPercent)}%${m.cacheSavingsUsd > 0 ? ` (-${formatUsd(m.cacheSavingsUsd)} 절감)` : ''}`
+            : ''
+        const title = `${m.shortName}: ${formatUsd(m.costUsd)} (${Math.round(m.sharePercent)}%) · In ${formatTokens(m.inputTokens)} / Out ${formatTokens(m.outputTokens)} / CacheR ${formatTokens(m.cacheReadTokens)}${cachePart}`
         return `<div class="stacked-seg" style="width:${pct.toFixed(1)}%;background:${modelColor(m.model)}" title="${escapeHtml(title)}"></div>`
       })
       .join('')
 
     const legend = top
       .map((m) => {
-        const title = `In ${formatTokens(m.inputTokens)} · Out ${formatTokens(m.outputTokens)} · CacheR ${formatTokens(m.cacheReadTokens)} · CacheW ${formatTokens(m.cacheWriteTokens)}`
+        const cachePart =
+          typeof m.cacheHitPercent === 'number'
+            ? ` · 캐시 ${Math.round(m.cacheHitPercent)}%${m.cacheSavingsUsd > 0 ? ` (정가 ${formatUsd(m.uncachedCostUsd)}, -${formatUsd(m.cacheSavingsUsd)})` : ''}`
+            : ''
+        const title = `In ${formatTokens(m.inputTokens)} · Out ${formatTokens(m.outputTokens)} · CacheR ${formatTokens(m.cacheReadTokens)} · CacheW ${formatTokens(m.cacheWriteTokens)}${cachePart}`
         return `
           <div class="model-row" title="${escapeHtml(title)}">
             <span class="model-name">
@@ -304,8 +328,27 @@
       })
       .join('')
 
+    const cacheLabel = formatCachePct(accCacheInfo?.cacheHitPercent)
+    const savingsText =
+      accCacheInfo && accCacheInfo.cacheSavingsUsd > 0 && accCacheInfo.uncachedCostUsd > 0
+        ? `정가 ${formatUsd(accCacheInfo.uncachedCostUsd)} · -${formatUsd(accCacheInfo.cacheSavingsUsd)} 절감`
+        : ''
+    const cacheTone =
+      typeof accCacheInfo?.cacheHitPercent === 'number' && accCacheInfo.cacheHitPercent >= 50
+        ? 'tone-success'
+        : ''
+    const cacheStrip = cacheLabel
+      ? `
+        <div class="cache-strip num" title="프롬프트 캐시 힛트 할인이 적용된 API 실비용 기준입니다.">
+          <span class="pill ${cacheTone}">캐시 ${escapeHtml(cacheLabel)}</span>
+          ${savingsText ? `<span class="cache-savings">${escapeHtml(savingsText)}</span>` : ''}
+        </div>
+      `
+      : ''
+
     return `
       <div class="model-section">
+        ${cacheStrip}
         <div class="stacked-bar" aria-label="모델별 비용 비중">${segments}</div>
         <div class="model-legend">${legend}</div>
       </div>
@@ -414,7 +457,11 @@
           }
         </div>
 
-        ${renderModelMix(acc.modelBreakdown)}
+        ${renderModelMix(acc.modelBreakdown, {
+          cacheHitPercent: acc.cacheHitPercent,
+          uncachedCostUsd: acc.uncachedCostUsd,
+          cacheSavingsUsd: acc.cacheSavingsUsd
+        })}
       </section>
     `
   }
@@ -466,13 +513,38 @@
       `
     }
 
+    let filteredPromptTokens = 0
+    let filteredCacheReadTokens = 0
+    let filteredSavingsUsd = 0
+    for (const a of accounts) {
+      filteredSavingsUsd += a.cacheSavingsUsd || 0
+      for (const m of a.modelBreakdown || []) {
+        const prompt = (m.inputTokens || 0) + (m.cacheReadTokens || 0) + (m.cacheWriteTokens || 0)
+        if (prompt > 0) {
+          filteredPromptTokens += prompt
+          filteredCacheReadTokens += m.cacheReadTokens || 0
+        }
+      }
+    }
+    const filteredCacheHitPct =
+      filteredPromptTokens > 0
+        ? (filteredCacheReadTokens / filteredPromptTokens) * 100
+        : uiState.providerFilter === 'all'
+          ? view.summary?.overallCacheHitPercent ?? null
+          : null
+    const kpiCacheLabel = formatCachePct(filteredCacheHitPct)
+    const kpiCostTooltip =
+      filteredSavingsUsd > 0
+        ? `캐시 할인 반영 실비용 · 정가 대비 -${formatUsd(filteredSavingsUsd)} 절감`
+        : '모델별 API 단가 환산 누적 비용'
+
     return `
       ${alertHtml}
       <div class="kpi-grid">
-        <div class="kpi-tile">
+        <div class="kpi-tile" title="${escapeHtml(kpiCostTooltip)}">
           <span class="kpi-label">추적 누적 API 가치</span>
           <span class="kpi-value num">${escapeHtml(formatUsd(totalCost))}</span>
-          <span class="kpi-sub num">${escapeHtml(formatTokens(totalTokens))} tok · 활성 ${activeCount}</span>
+          <span class="kpi-sub num">${escapeHtml(formatTokens(totalTokens))} tok · ${kpiCacheLabel ? `캐시 ${escapeHtml(kpiCacheLabel)}` : `활성 ${activeCount}`}</span>
         </div>
         <div class="kpi-tile">
           <span class="kpi-label">대표 추정 월 가치</span>
@@ -611,7 +683,7 @@
               <span class="history-val num">${r.estimatedMonthlyUsd > 0 ? `${escapeHtml(formatUsd(r.estimatedMonthlyUsd))}/월` : `${escapeHtml(formatTokens(r.tokensPerPercent))} tok`}</span>
             </div>
             <div class="history-sub num">
-              <span>Δ+${escapeHtml(r.totalDeltaPercent)}% · ${escapeHtml(formatUsd(r.usdPerPercent))}/1% · ${r.sampleCount}건</span>
+              <span>Δ+${escapeHtml(r.totalDeltaPercent)}% · ${escapeHtml(formatUsd(r.usdPerPercent))}/1%${formatCachePct(r.cacheHitPercent) ? ` · 캐시 ${escapeHtml(formatCachePct(r.cacheHitPercent))}` : ''} · ${r.sampleCount}건</span>
               ${
                 r.baselineChangePercent !== null
                   ? `<span class="tone-text-${diffTone}">기준 ${escapeHtml(formatSignedPercent(r.baselineChangePercent))}</span>`
@@ -685,6 +757,12 @@
               ? `<span class="pill">$0 · 제외</span>`
               : ''
 
+        const entryCacheLabel = formatCachePct(e.cacheHitPercent)
+        const cacheBadge =
+          entryCacheLabel && e.quality === 'valid'
+            ? `<span class="pill ${e.cacheHitPercent >= 50 ? 'tone-success' : ''} num">캐시 ${escapeHtml(entryCacheLabel)}</span>`
+            : ''
+
         const detailHtml = isExpanded
           ? `
             <div class="ledger-detail">
@@ -692,19 +770,22 @@
               ${
                 (e.modelBreakdown || []).length > 0
                   ? e.modelBreakdown
-                      .map(
-                        (m) => `
+                      .map((m) => {
+                        const mCache = formatCachePct(m.cacheHitPercent)
+                        const mSave =
+                          m.cacheSavingsUsd > 0 ? ` (-${formatUsd(m.cacheSavingsUsd)})` : ''
+                        return `
                           <div class="detail-model">
                             <div class="detail-model-head num">
                               <span>${escapeHtml(m.shortName)}</span>
                               <span>${escapeHtml(formatUsd(m.costUsd))} (${Math.round(m.sharePercent)}%)</span>
                             </div>
                             <div class="detail-tokens num">
-                              In ${escapeHtml(formatTokens(m.inputTokens))} · Out ${escapeHtml(formatTokens(m.outputTokens))} · CacheR ${escapeHtml(formatTokens(m.cacheReadTokens))} · CacheW ${escapeHtml(formatTokens(m.cacheWriteTokens))}
+                              In ${escapeHtml(formatTokens(m.inputTokens))} · Out ${escapeHtml(formatTokens(m.outputTokens))} · CacheR ${escapeHtml(formatTokens(m.cacheReadTokens))} · CacheW ${escapeHtml(formatTokens(m.cacheWriteTokens))}${mCache ? ` · 캐시 ${escapeHtml(mCache)}${escapeHtml(mSave)}` : ''}
                             </div>
                           </div>
                         `
-                      )
+                      })
                       .join('')
                   : `<div class="detail-tokens">상세 모델 토큰 기록 없음 (총 ${escapeHtml(formatTokens(e.deltaTokens))} tok)</div>`
               }
@@ -733,7 +814,7 @@
               </div>
               <div class="ledger-row-1">
                 <span class="ledger-sub">${escapeHtml(e.topModelsSummary !== '-' ? e.topModelsSummary : `${formatTokens(e.deltaTokens)} tok`)}</span>
-                ${qualityBadge}
+                <span class="ledger-badges">${cacheBadge}${qualityBadge}</span>
               </div>
             </button>
             ${detailHtml}
@@ -892,7 +973,7 @@
 
       <footer class="footer">
         <span>모델 단가 · 경고 기준은 플러그인 설정에서 변경</span>
-        <span class="mono">v0.4.1</span>
+        <span class="mono">v0.4.2</span>
       </footer>
     `
   }

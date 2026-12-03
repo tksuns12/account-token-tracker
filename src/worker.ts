@@ -11,6 +11,11 @@ import {
   type MessageUsageWatermark
 } from './claude-logs'
 import {
+  scanCodexLocalDeltas,
+  type CodexDeltaScanResult,
+  type CodexFileWatermark
+} from './codex-logs'
+import {
   applySnapshot,
   buildDashboardView,
   buildLedgerCsv,
@@ -19,6 +24,7 @@ import {
   migrateState,
   normalizeAgentToProvider,
   parseAccountListResponse,
+  repriceState,
   type DashboardView,
   type LedgerEntry,
   type ModelTokenUsage,
@@ -27,7 +33,11 @@ import {
   type StoredSessionBaseline,
   type TrackerState
 } from './model'
-import { parseCustomPricing, type CustomPricingOverrides } from './pricing'
+import {
+  CURRENT_PRICING_REVISION,
+  parseCustomPricing,
+  type CustomPricingOverrides
+} from './pricing'
 
 const execFileAsync = promisify(execFile)
 
@@ -87,19 +97,25 @@ function trimCursorsForStorage(
 ): {
   claudeFileOffsets: Record<string, number>
   antigravityFileOffsets: Record<string, number>
+  codexFileOffsets: Record<string, number>
   recentClaudeMessageUsage: Record<string, MessageUsageWatermark>
   recentAntigravitySteps: string[]
+  codexFileWatermarks: Record<string, CodexFileWatermark>
 } {
   let claudeOffsets = state.claudeFileOffsets
   let agOffsets = state.antigravityFileOffsets
+  let codexOffsets = state.codexFileOffsets
   let msgUsage = state.recentClaudeMessageUsage
   let agSteps = state.recentAntigravitySteps
+  let codexWatermarks = state.codexFileWatermarks
 
   const build = () => ({
     claudeFileOffsets: claudeOffsets,
     antigravityFileOffsets: agOffsets,
+    codexFileOffsets: codexOffsets,
     recentClaudeMessageUsage: msgUsage,
-    recentAntigravitySteps: agSteps
+    recentAntigravitySteps: agSteps,
+    codexFileWatermarks: codexWatermarks
   })
 
   if (jsonByteSize(build()) <= maxBytes) return build()
@@ -112,6 +128,10 @@ function trimCursorsForStorage(
   if (agSteps.length > 80) {
     agSteps = agSteps.slice(-80)
   }
+  const codexWmKeys = Object.keys(codexWatermarks)
+  if (codexWmKeys.length > 80) {
+    codexWatermarks = Object.fromEntries(codexWmKeys.slice(-80).map((k) => [k, codexWatermarks[k]]))
+  }
   if (jsonByteSize(build()) <= maxBytes) return build()
 
   const claudeEntries = Object.entries(claudeOffsets)
@@ -122,10 +142,15 @@ function trimCursorsForStorage(
   if (agEntries.length > 100) {
     agOffsets = Object.fromEntries(agEntries.slice(0, 100))
   }
+  const codexEntries = Object.entries(codexOffsets)
+  if (codexEntries.length > 100) {
+    codexOffsets = Object.fromEntries(codexEntries.slice(0, 100))
+  }
   if (jsonByteSize(build()) <= maxBytes) return build()
 
   msgUsage = {}
   agSteps = []
+  codexWatermarks = {}
   return build()
 }
 
@@ -189,9 +214,18 @@ export type LocalAntigravityDeltaFetcher = (
   prevSeenSteps?: string[]
 ) => AntigravityDeltaScanResult
 
+export type LocalCodexDeltaFetcher = (
+  prevOffsets: Record<string, number>,
+  isBaseline: boolean,
+  lastPollAt: number | null,
+  overrides?: CustomPricingOverrides,
+  prevWatermarks?: Record<string, CodexFileWatermark>
+) => CodexDeltaScanResult
+
 let customFetcher: AccountListFetcher | null = null
 let customClaudeDeltaFetcher: LocalClaudeDeltaFetcher | null = null
 let customAntigravityDeltaFetcher: LocalAntigravityDeltaFetcher | null = null
+let customCodexDeltaFetcher: LocalCodexDeltaFetcher | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let inFlightRefresh: Promise<DashboardView> | null = null
@@ -212,6 +246,11 @@ export function setAntigravityDeltaFetcherForTests(
   fetcher: LocalAntigravityDeltaFetcher | null
 ): void {
   customAntigravityDeltaFetcher = fetcher
+}
+
+/** Allows unit tests to inject a mock incremental Codex rollout JSONL scanner. */
+export function setCodexDeltaFetcherForTests(fetcher: LocalCodexDeltaFetcher | null): void {
+  customCodexDeltaFetcher = fetcher
 }
 
 async function fetchAccountQuotasFromCli(): Promise<QuotaWindowSample[]> {
@@ -244,8 +283,10 @@ async function loadState(orca: OrcaWorkerApi): Promise<TrackerState> {
         sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? sessions : {},
       claudeFileOffsets: cObj.claudeFileOffsets ?? {},
       antigravityFileOffsets: cObj.antigravityFileOffsets ?? {},
+      codexFileOffsets: cObj.codexFileOffsets ?? {},
       recentClaudeMessageUsage: cObj.recentClaudeMessageUsage ?? {},
-      recentAntigravitySteps: cObj.recentAntigravitySteps ?? []
+      recentAntigravitySteps: cObj.recentAntigravitySteps ?? [],
+      codexFileWatermarks: cObj.codexFileWatermarks ?? {}
     })
   }
 
@@ -257,6 +298,8 @@ async function loadState(orca: OrcaWorkerApi): Promise<TrackerState> {
 async function saveState(orca: OrcaWorkerApi, state: TrackerState): Promise<void> {
   const core = {
     version: state.version,
+    pricingRevision: state.pricingRevision ?? CURRENT_PRICING_REVISION,
+    customPricingHash: state.customPricingHash ?? '',
     lastPollAt: state.lastPollAt,
     lastError: state.lastError,
     windows: state.windows,
@@ -292,6 +335,8 @@ async function saveCoreError(
       CORE_KEY,
       toPlainJson({
         version: errored.version,
+        pricingRevision: errored.pricingRevision ?? CURRENT_PRICING_REVISION,
+        customPricingHash: errored.customPricingHash ?? '',
         lastPollAt: errored.lastPollAt,
         lastError: errored.lastError,
         windows: errored.windows,
@@ -309,6 +354,7 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
   maxLedgerEntries: number
   nerfAlertDropPercent: number
   customPricing: CustomPricingOverrides
+  customPricingHash: string
 }> {
   try {
     const all = await orca.settings.get()
@@ -325,20 +371,37 @@ async function readSettings(orca: OrcaWorkerApi): Promise<{
         ? all.nerfAlertDropPercent
         : DEFAULT_NERF_ALERT_DROP
     const customPricing = parseCustomPricing(all.customPricingJson)
+    const customPricingHash =
+      Object.keys(customPricing).length > 0 ? JSON.stringify(customPricing) : ''
     return {
       pollIntervalSec: poll,
       maxLedgerEntries: maxLedger,
       nerfAlertDropPercent: nerfDrop,
-      customPricing
+      customPricing,
+      customPricingHash
     }
   } catch {
     return {
       pollIntervalSec: DEFAULT_POLL_SEC,
       maxLedgerEntries: DEFAULT_MAX_LEDGER,
       nerfAlertDropPercent: DEFAULT_NERF_ALERT_DROP,
-      customPricing: {}
+      customPricing: {},
+      customPricingHash: ''
     }
   }
+}
+
+function maybeRepriceState(
+  state: TrackerState,
+  customPricing: CustomPricingOverrides,
+  customPricingHash: string
+): { state: TrackerState; changed: boolean } {
+  const needsUpgrade = (state.pricingRevision ?? 1) !== CURRENT_PRICING_REVISION
+  const customChanged = (state.customPricingHash ?? '') !== customPricingHash
+  if (!needsUpgrade && !customChanged) {
+    return { state, changed: false }
+  }
+  return { state: repriceState(state, customPricing, customPricingHash), changed: true }
 }
 
 async function updateStatusBar(orca: OrcaWorkerApi, view: DashboardView): Promise<void> {
@@ -363,8 +426,10 @@ async function collectUsageData(
   directProviderDeltas: Record<string, Record<string, ModelTokenUsage>>
   nextClaudeOffsets: Record<string, number>
   nextAntigravityOffsets: Record<string, number>
+  nextCodexOffsets: Record<string, number>
   nextClaudeMessageUsage: Record<string, MessageUsageWatermark>
   nextAntigravitySteps: string[]
+  nextCodexWatermarks: Record<string, CodexFileWatermark>
 }> {
   const isBaseline = prevState.lastPollAt === null
 
@@ -424,12 +489,43 @@ async function collectUsageData(
     orca.log(`scanAntigravityLocalDeltas failed: ${String(err)}`)
   }
 
+  let codexDelta: CodexDeltaScanResult = {
+    nextOffsets: prevState.codexFileOffsets,
+    nextWatermarks: prevState.codexFileWatermarks,
+    deltaModels: {},
+    deltaTokens: 0,
+    deltaCostUsd: 0,
+    hasLocalLogs: false
+  }
+  try {
+    codexDelta = customCodexDeltaFetcher
+      ? customCodexDeltaFetcher(
+          prevState.codexFileOffsets,
+          isBaseline,
+          prevState.lastPollAt,
+          customPricing,
+          prevState.codexFileWatermarks
+        )
+      : scanCodexLocalDeltas(
+          prevState.codexFileOffsets,
+          isBaseline,
+          prevState.lastPollAt,
+          customPricing,
+          { prevWatermarks: prevState.codexFileWatermarks }
+        )
+  } catch (err) {
+    orca.log(`scanCodexLocalDeltas failed: ${String(err)}`)
+  }
+
   const directProviderDeltas: Record<string, Record<string, ModelTokenUsage>> = {}
   if (Object.keys(claudeDelta.deltaModels).length > 0) {
     directProviderDeltas.claude = claudeDelta.deltaModels
   }
   if (Object.keys(agDelta.deltaModels).length > 0) {
     directProviderDeltas.antigravity = agDelta.deltaModels
+  }
+  if (Object.keys(codexDelta.deltaModels).length > 0) {
+    directProviderDeltas.codex = codexDelta.deltaModels
   }
 
   const sessions: SessionRecord[] = []
@@ -440,6 +536,7 @@ async function collectUsageData(
         const prov = normalizeAgentToProvider(s.agent)
         if (claudeDelta.hasLocalLogs && prov === 'claude') continue
         if (agDelta.hasLocalLogs && prov === 'antigravity') continue
+        if (codexDelta.hasLocalLogs && prov === 'codex') continue
         sessions.push({
           sessionId: s.sessionId,
           agent: s.agent,
@@ -459,16 +556,20 @@ async function collectUsageData(
     directProviderDeltas,
     nextClaudeOffsets: claudeDelta.nextOffsets,
     nextAntigravityOffsets: agDelta.nextOffsets,
+    nextCodexOffsets: codexDelta.nextOffsets,
     nextClaudeMessageUsage: claudeDelta.nextMessageUsage ?? prevState.recentClaudeMessageUsage,
-    nextAntigravitySteps: agDelta.nextSeenSteps ?? prevState.recentAntigravitySteps
+    nextAntigravitySteps: agDelta.nextSeenSteps ?? prevState.recentAntigravitySteps,
+    nextCodexWatermarks: codexDelta.nextWatermarks ?? prevState.codexFileWatermarks
   }
 }
 
 async function runRefresh(orca: OrcaWorkerApi): Promise<DashboardView> {
   if (inFlightRefresh) return inFlightRefresh
   inFlightRefresh = (async () => {
-    const prev = await loadState(orca)
-    const { maxLedgerEntries, nerfAlertDropPercent, customPricing } = await readSettings(orca)
+    const rawPrev = await loadState(orca)
+    const { maxLedgerEntries, nerfAlertDropPercent, customPricing, customPricingHash } =
+      await readSettings(orca)
+    const { state: prev } = maybeRepriceState(rawPrev, customPricing, customPricingHash)
     const now = Date.now()
     try {
       const [quotas, usageData] = await Promise.all([
@@ -485,10 +586,12 @@ async function runRefresh(orca: OrcaWorkerApi): Promise<DashboardView> {
         usageData.nextClaudeOffsets,
         usageData.nextAntigravityOffsets,
         usageData.nextClaudeMessageUsage,
-        usageData.nextAntigravitySteps
+        usageData.nextAntigravitySteps,
+        usageData.nextCodexOffsets,
+        usageData.nextCodexWatermarks
       )
       await saveState(orca, next)
-      const view = buildDashboardView(next, nerfAlertDropPercent, now)
+      const view = buildDashboardView(next, nerfAlertDropPercent, now, customPricing)
       await updateStatusBar(orca, view)
       orca.panels.post('tracker.updated', toPanelPayload(view))
       return view
@@ -496,7 +599,7 @@ async function runRefresh(orca: OrcaWorkerApi): Promise<DashboardView> {
       const message = err instanceof Error ? err.message : String(err)
       orca.log(`snapshot failed: ${message}`)
       const errored = await saveCoreError(orca, prev, message)
-      const view = buildDashboardView(errored, nerfAlertDropPercent, now)
+      const view = buildDashboardView(errored, nerfAlertDropPercent, now, customPricing)
       orca.panels.post('tracker.updated', toPanelPayload(view))
       return view
     } finally {
@@ -520,11 +623,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   deactivated = false
 
   orca.panels.handle('tracker.get', async () => {
-    const [state, { nerfAlertDropPercent }] = await Promise.all([
-      loadState(orca),
-      readSettings(orca)
-    ])
-    return toPanelPayload(buildDashboardView(state, nerfAlertDropPercent))
+    const [rawState, { nerfAlertDropPercent, customPricing, customPricingHash }] =
+      await Promise.all([loadState(orca), readSettings(orca)])
+    const { state, changed } = maybeRepriceState(rawState, customPricing, customPricingHash)
+    if (changed && state.lastPollAt !== null) {
+      await saveState(orca, state)
+    }
+    return toPanelPayload(buildDashboardView(state, nerfAlertDropPercent, Date.now(), customPricing))
   })
 
   orca.panels.handle('tracker.refresh', async () => {
@@ -532,10 +637,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('tracker.reset', async () => {
-    const empty = createEmptyState()
-    const { nerfAlertDropPercent } = await readSettings(orca)
+    const { nerfAlertDropPercent, customPricing, customPricingHash } = await readSettings(orca)
+    const empty = { ...createEmptyState(), customPricingHash }
     await saveState(orca, empty)
-    const view = buildDashboardView(empty, nerfAlertDropPercent)
+    const view = buildDashboardView(empty, nerfAlertDropPercent, Date.now(), customPricing)
     await updateStatusBar(orca, view)
     const payload = toPanelPayload(view)
     orca.panels.post('tracker.updated', payload)
@@ -543,20 +648,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('tracker.exportCsv', async () => {
-    const state = await loadState(orca)
+    const [state, { customPricing }] = await Promise.all([loadState(orca), readSettings(orca)])
     const stamp = new Date().toISOString().slice(0, 10)
     return {
       filename: `orca-account-tokens-ledger-${stamp}.csv`,
-      csv: buildLedgerCsv(state.ledger)
+      csv: buildLedgerCsv(state.ledger, customPricing)
     }
   })
 
   orca.panels.handle('tracker.exportTrendsCsv', async ({ granularity }) => {
-    const [state, { nerfAlertDropPercent }] = await Promise.all([
+    const [state, { nerfAlertDropPercent, customPricing }] = await Promise.all([
       loadState(orca),
       readSettings(orca)
     ])
-    const view = buildDashboardView(state, nerfAlertDropPercent)
+    const view = buildDashboardView(state, nerfAlertDropPercent, Date.now(), customPricing)
     const rows = granularity === 'month' ? view.monthlyRows : view.weeklyRows
     const stamp = new Date().toISOString().slice(0, 10)
     return {
@@ -591,20 +696,23 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (key === 'pollIntervalSec') {
       void startPolling()
     } else if (key === 'nerfAlertDropPercent' || key === 'customPricingJson') {
-      const [state, { nerfAlertDropPercent }] = await Promise.all([
-        loadState(orca),
-        readSettings(orca)
-      ])
-      const view = buildDashboardView(state, nerfAlertDropPercent)
+      const [rawState, { nerfAlertDropPercent, customPricing, customPricingHash }] =
+        await Promise.all([loadState(orca), readSettings(orca)])
+      const { state, changed } = maybeRepriceState(rawState, customPricing, customPricingHash)
+      if (changed) {
+        await saveState(orca, state)
+      }
+      const view = buildDashboardView(state, nerfAlertDropPercent, Date.now(), customPricing)
       await updateStatusBar(orca, view)
       orca.panels.post('tracker.updated', toPanelPayload(view))
     }
   })
 
-  void loadState(orca).then(async (state) => {
+  void loadState(orca).then(async (rawState) => {
     if (deactivated) return
-    const { nerfAlertDropPercent } = await readSettings(orca)
-    await updateStatusBar(orca, buildDashboardView(state, nerfAlertDropPercent))
+    const { nerfAlertDropPercent, customPricing, customPricingHash } = await readSettings(orca)
+    const { state } = maybeRepriceState(rawState, customPricing, customPricingHash)
+    await updateStatusBar(orca, buildDashboardView(state, nerfAlertDropPercent, Date.now(), customPricing))
     await startPolling()
     if (!deactivated) void runRefresh(orca)
   })

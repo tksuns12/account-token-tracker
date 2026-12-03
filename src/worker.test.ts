@@ -11,6 +11,7 @@ import {
   parseClaudeJsonlIncremental,
   scanClaudeLocalDeltas
 } from './claude-logs'
+import { parseCodexJsonlIncremental, scanCodexLocalDeltas } from './codex-logs'
 import {
   applySnapshot,
   buildDashboardView,
@@ -21,9 +22,10 @@ import {
   getMonthKey,
   migrateState,
   parseAccountListResponse,
+  repriceState,
   type QuotaWindowSample
 } from './model'
-import { computeUsageCostUsd, formatUsd, formatUsdCompact } from './pricing'
+import { computeAggregateCacheStats, computeUsageCostUsd, formatUsd, formatUsdCompact } from './pricing'
 import * as main from './worker'
 
 test('parses Claude JSONL deduplicating multi-block messages and computes model USD', () => {
@@ -794,5 +796,458 @@ test('shards storage keys and keeps every storage write & panel payload under 25
   } finally {
     main.setAccountListFetcherForTests(null)
     main.setClaudeDeltaFetcherForTests(null)
+  }
+})
+
+test('parses Codex rollout JSONL subtracting cached_input_tokens from input_tokens and deduplicating heartbeats', () => {
+  const now = Date.UTC(2026, 11, 3, 6, 0, 0)
+  const chunk1 = [
+    JSON.stringify({
+      timestamp: new Date(now - 3_600_000).toISOString(),
+      type: 'turn_context',
+      payload: { model: 'gpt-5.3-codex' }
+    }),
+    // Old event before sinceMs: updates baseline totals without emitting cost
+    JSON.stringify({
+      timestamp: new Date(now - 3_600_000).toISOString(),
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 500_000,
+            cached_input_tokens: 400_000,
+            output_tokens: 10_000,
+            reasoning_output_tokens: 2_000
+          },
+          last_token_usage: {
+            input_tokens: 500_000,
+            cached_input_tokens: 400_000,
+            output_tokens: 10_000,
+            reasoning_output_tokens: 2_000
+          }
+        }
+      }
+    }),
+    // New turn: 100K total input where 90K is cached -> 10K uncached input + 90K cacheRead + 2K output
+    JSON.stringify({
+      timestamp: new Date(now).toISOString(),
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 600_000,
+            cached_input_tokens: 490_000,
+            output_tokens: 12_000,
+            reasoning_output_tokens: 2_500
+          },
+          last_token_usage: {
+            input_tokens: 100_000,
+            cached_input_tokens: 90_000,
+            output_tokens: 2_000,
+            reasoning_output_tokens: 500
+          }
+        }
+      }
+    }),
+    // Duplicate heartbeat with identical total_token_usage: must be ignored
+    JSON.stringify({
+      timestamp: new Date(now + 2_000).toISOString(),
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 600_000,
+            cached_input_tokens: 490_000,
+            output_tokens: 12_000,
+            reasoning_output_tokens: 2_500
+          },
+          last_token_usage: {
+            input_tokens: 100_000,
+            cached_input_tokens: 90_000,
+            output_tokens: 2_000,
+            reasoning_output_tokens: 500
+          }
+        }
+      }
+    })
+  ].join('\n')
+
+  const res1 = parseCodexJsonlIncremental(chunk1, undefined, { sinceMs: now - 60_000 })
+  const codex = res1.models['gpt-5.3-codex']
+  assert.ok(codex)
+  assert.equal(codex.inputTokens, 10_000)
+  assert.equal(codex.cacheReadTokens, 90_000)
+  assert.equal(codex.outputTokens, 2_000)
+  assert.equal(codex.totalTokens, 102_000)
+  // gpt-5.3-codex: $2.50 in, $10 out, $0.25 cacheRead -> 0.025 + 0.020 + 0.0225 = $0.0675
+  assert.equal(Number(codex.costUsd.toFixed(4)), 0.0675)
+
+  const stats = computeAggregateCacheStats(res1.models)
+  assert.equal(Math.round(stats.cacheHitPercent ?? 0), 90)
+  // Without cache: 100K * $2.50/M + 2K * $10/M = $0.27 -> savings = $0.2025
+  assert.equal(Number(stats.cacheSavingsUsd.toFixed(4)), 0.2025)
+
+  // Next poll with same watermark and a new turn (no turn_context repeated): model persists
+  const chunk2 = JSON.stringify({
+    timestamp: new Date(now + 10_000).toISOString(),
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        total_token_usage: {
+          input_tokens: 700_000,
+          cached_input_tokens: 585_000,
+          output_tokens: 13_000,
+          reasoning_output_tokens: 2_800
+        },
+        last_token_usage: {
+          input_tokens: 100_000,
+          cached_input_tokens: 95_000,
+          output_tokens: 1_000,
+          reasoning_output_tokens: 300
+        }
+      }
+    }
+  })
+  const res2 = parseCodexJsonlIncremental(chunk2, undefined, { prevWatermark: res1.nextWatermark })
+  assert.equal(res2.models['gpt-5.3-codex'].inputTokens, 5_000)
+  assert.equal(res2.models['gpt-5.3-codex'].cacheReadTokens, 95_000)
+  assert.equal(res2.models['gpt-5.3-codex'].outputTokens, 1_000)
+})
+
+test('scans Codex rollout logs and multi-profile Claude logs incrementally without backfill', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'att-multi-'))
+  try {
+    // Codex baseline + incremental tail
+    const codexDir = path.join(tmpRoot, 'codex-sessions', '2026', '12', '03')
+    fs.mkdirSync(codexDir, { recursive: true })
+    const rolloutPath = path.join(codexDir, 'rollout-1.jsonl')
+    const baseLine =
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'turn_context',
+        payload: { model: 'gpt-5-codex' }
+      }) +
+      '\n' +
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: 1_000_000,
+              cached_input_tokens: 900_000,
+              output_tokens: 50_000,
+              reasoning_output_tokens: 0
+            }
+          }
+        }
+      }) +
+      '\n'
+    fs.writeFileSync(rolloutPath, baseLine)
+
+    const baseScan = scanCodexLocalDeltas({}, false, Date.now() - 10_000, undefined, {
+      sessionDirs: [path.join(tmpRoot, 'codex-sessions')]
+    })
+    assert.equal(baseScan.hasLocalLogs, true)
+    assert.equal(baseScan.deltaTokens, 0)
+    assert.equal(baseScan.deltaCostUsd, 0)
+
+    fs.appendFileSync(
+      rolloutPath,
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: 1_100_000,
+              cached_input_tokens: 990_000,
+              output_tokens: 52_000,
+              reasoning_output_tokens: 0
+            },
+            last_token_usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 90_000,
+              output_tokens: 2_000,
+              reasoning_output_tokens: 0
+            }
+          }
+        }
+      }) + '\n'
+    )
+    const nextScan = scanCodexLocalDeltas(
+      baseScan.nextOffsets,
+      false,
+      Date.now() - 10_000,
+      undefined,
+      {
+        sessionDirs: [path.join(tmpRoot, 'codex-sessions')],
+        prevWatermarks: baseScan.nextWatermarks
+      }
+    )
+    assert.equal(nextScan.deltaTokens, 102_000)
+    assert.equal(Number(nextScan.deltaCostUsd.toFixed(4)), 0.0675)
+
+    // Multi-profile Claude scan
+    const claudeDir1 = path.join(tmpRoot, 'claude-1', 'proj')
+    const claudeDir2 = path.join(tmpRoot, 'claude-2', 'proj')
+    fs.mkdirSync(claudeDir1, { recursive: true })
+    fs.mkdirSync(claudeDir2, { recursive: true })
+    const cFile1 = path.join(claudeDir1, 's.jsonl')
+    const cFile2 = path.join(claudeDir2, 's.jsonl')
+    fs.writeFileSync(cFile1, '')
+    fs.writeFileSync(cFile2, '')
+
+    const cBase = scanClaudeLocalDeltas({}, true, null, undefined, {
+      projectsDirs: [path.join(tmpRoot, 'claude-1'), path.join(tmpRoot, 'claude-2')]
+    })
+    assert.equal(Object.keys(cBase.nextOffsets).length, 2)
+
+    fs.appendFileSync(
+      cFile2,
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        message: {
+          id: 'msg_prof2',
+          model: 'claude-sonnet-5-5',
+          usage: {
+            input_tokens: 10_000,
+            output_tokens: 1_000,
+            cache_read_input_tokens: 90_000
+          }
+        }
+      }) + '\n'
+    )
+    const cNext = scanClaudeLocalDeltas(cBase.nextOffsets, false, Date.now() - 5_000, undefined, {
+      projectsDirs: [path.join(tmpRoot, 'claude-1'), path.join(tmpRoot, 'claude-2')],
+      prevMessageUsage: cBase.nextMessageUsage
+    })
+    assert.equal(cNext.deltaTokens, 101_000)
+    // Sonnet: 10K * $3/M ($0.03) + 1K * $15/M ($0.015) + 90K * $0.30/M ($0.027) = $0.072
+    assert.equal(Number(cNext.deltaCostUsd.toFixed(4)), 0.072)
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('Antigravity parser filters by created_at, applies 90% Gemini cache discount, and repriceState updates stored costs', () => {
+  const now = Date.UTC(2026, 11, 3, 6, 0, 0)
+  const transcript = [
+    JSON.stringify({
+      step_index: 1,
+      created_at: new Date(now - 3_600_000).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 500_000,
+      cache_read_tokens: 5_000_000,
+      output_tokens: 100_000
+    }),
+    JSON.stringify({
+      step_index: 2,
+      created_at: new Date(now).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      input_tokens: 100_000,
+      cache_read_tokens: 1_000_000,
+      output_tokens: 10_000
+    }),
+    JSON.stringify({
+      step_index: 3,
+      created_at: new Date(now).toISOString(),
+      model: 'gemini-4-carbon-high',
+      input_tokens: 100_000,
+      cache_read_tokens: 1_000_000,
+      output_tokens: 10_000
+    }),
+    JSON.stringify({
+      step_index: 4,
+      created_at: new Date(now).toISOString(),
+      model: 'orchestrator-neon',
+      input_tokens: 100_000,
+      cache_read_tokens: 0,
+      output_tokens: 0
+    })
+  ].join('\n')
+
+  const models = parseAntigravityTranscriptContent(transcript, undefined, {
+    sinceMs: now - 60_000,
+    fileKey: 'conv-created-at'
+  })
+  // Step 1 filtered out via `created_at`
+  assert.equal(models['gemini-4-neon-xhigh'].inputTokens, 100_000)
+  assert.equal(models['gemini-4-neon-xhigh'].cacheReadTokens, 1_000_000)
+  // Neon: 100K*$1.25/M ($0.125) + 10K*$10/M ($0.10) + 1M*$0.125/M ($0.125) = $0.35
+  assert.equal(Number(models['gemini-4-neon-xhigh'].costUsd.toFixed(4)), 0.35)
+  // Carbon: 100K*$0.50/M ($0.05) + 10K*$3/M ($0.03) + 1M*$0.05/M ($0.05) = $0.13
+  assert.equal(Number(models['gemini-4-carbon-high'].costUsd.toFixed(4)), 0.13)
+  assert.equal(Number(models['orchestrator-neon'].costUsd.toFixed(4)), 0.125)
+
+  // All 3 models route into Gemini Models bucket
+  const routed = filterModelsForWindow(
+    'antigravity',
+    'bucket:gemini_models_weekly',
+    'Gemini Models · Weekly',
+    models
+  )
+  assert.equal(Object.keys(routed).length, 3)
+
+  // Verify repriceState recalculates stored window & ledger costs with updated rules / overrides
+  const state = createEmptyState()
+  state.pricingRevision = 1
+  state.windows['antigravity::acc::bucket:gemini_models_weekly'] = {
+    key: 'antigravity::acc::bucket:gemini_models_weekly',
+    provider: 'antigravity',
+    accountId: 'acc',
+    accountLabel: 'user@example.com',
+    planType: null,
+    isActiveAccount: true,
+    windowId: 'bucket:gemini_models_weekly',
+    windowLabel: 'Gemini Models · Weekly',
+    windowMinutes: 10080,
+    resetsAt: now + 86_400_000,
+    resetDescription: null,
+    baselinePercent: 20,
+    currentPercent: 21,
+    trackedDeltaPercent: 1,
+    trackedTokens: 1_110_000,
+    pendingTokens: 0,
+    trackedCostUsd: 0.5375, // Old 0.25x cacheRead cost ($0.125 + $0.10 + $0.3125)
+    pendingCostUsd: 0,
+    trackedModels: {
+      'gemini-4-neon-xhigh': {
+        inputTokens: 100_000,
+        outputTokens: 10_000,
+        cacheWrite5mTokens: 0,
+        cacheWrite1hTokens: 0,
+        cacheReadTokens: 1_000_000,
+        totalTokens: 1_110_000,
+        costUsd: 0.5375
+      }
+    },
+    pendingModels: {},
+    firstSeenAt: now - 60_000,
+    lastUpdatedAt: now
+  }
+
+  const repriced = repriceState(state)
+  assert.equal(
+    Number(
+      repriced.windows['antigravity::acc::bucket:gemini_models_weekly'].trackedCostUsd.toFixed(4)
+    ),
+    0.35
+  )
+  const view = buildDashboardView(repriced, 15, now)
+  assert.equal(Math.round(view.accounts[0].cacheHitPercent ?? 0), 91)
+  // Uncached: 1.1M * $1.25/M + 10K * $10/M = $1.475 -> savings = $1.125
+  assert.equal(Number(view.accounts[0].cacheSavingsUsd.toFixed(4)), 1.125)
+})
+
+test('worker ingests local Codex deltas without listSessions double-count and auto-reprices on pricingRevision upgrade', async () => {
+  let step = 0
+  main.setAccountListFetcherForTests(async () => [
+    {
+      provider: 'codex',
+      accountId: 'codex-1',
+      accountLabel: 'codex@example.com',
+      planType: 'plus',
+      isActiveAccount: true,
+      windowId: 'weekly',
+      windowLabel: 'Weekly (7d)',
+      windowMinutes: 10080,
+      usedPercent: step === 0 ? 10 : 12,
+      resetsAt: 2_000_000_000_000,
+      resetDescription: 'Mon 9:00 AM'
+    }
+  ])
+  main.setCodexDeltaFetcherForTests((_offsets, isBaseline) => {
+    if (isBaseline) {
+      return {
+        nextOffsets: { 'codex/rollout-1.jsonl': 500 },
+        nextWatermarks: {},
+        deltaModels: {},
+        deltaTokens: 0,
+        deltaCostUsd: 0,
+        hasLocalLogs: true
+      }
+    }
+    return {
+      nextOffsets: { 'codex/rollout-1.jsonl': 1200 },
+      nextWatermarks: {
+        'codex/rollout-1.jsonl': {
+          model: 'gpt-5.3-codex',
+          inputTokens: 1_000_000,
+          cachedInputTokens: 900_000,
+          outputTokens: 10_000,
+          reasoningOutputTokens: 0
+        }
+      },
+      deltaModels: {
+        'gpt-5.3-codex': {
+          inputTokens: 100_000,
+          outputTokens: 10_000,
+          cacheWrite5mTokens: 0,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 900_000,
+          totalTokens: 1_010_000,
+          costUsd: 0.575 // $0.25 + $0.10 + $0.225
+        }
+      },
+      deltaTokens: 1_010_000,
+      deltaCostUsd: 0.575,
+      hasLocalLogs: true
+    }
+  })
+
+  try {
+    const host = mockHost({
+      results: {
+        'agent.listSessions': () => ({
+          sessions: [
+            {
+              sessionId: 'codex-s1',
+              agent: 'codex',
+              title: 'Codex session that must be skipped when local logs exist',
+              workspaceId: null,
+              hostId: 'local',
+              branch: null,
+              createdAt: Date.now() - 500,
+              updatedAt: Date.now(),
+              messageCount: 5,
+              totalTokens: 99_999_999,
+              running: false
+            }
+          ],
+          truncated: false
+        })
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    await worker.request('tracker.refresh')
+    step = 1
+    const view = (await worker.request('tracker.refresh')) as unknown as {
+      accounts: Array<{
+        totalTrackedTokens: number
+        totalTrackedCostUsd: number
+        cacheHitPercent: number | null
+        cacheSavingsUsd: number
+      }>
+      ledgerViews: Array<{ cacheHitPercent: number | null; deltaCostUsd: number }>
+    }
+
+    assert.equal(view.accounts[0].totalTrackedTokens, 1_010_000)
+    assert.equal(Number(view.accounts[0].totalTrackedCostUsd.toFixed(4)), 0.575)
+    assert.equal(Math.round(view.accounts[0].cacheHitPercent ?? 0), 90)
+    assert.equal(Number(view.accounts[0].cacheSavingsUsd.toFixed(4)), 2.025)
+    assert.equal(Math.round(view.ledgerViews[0].cacheHitPercent ?? 0), 90)
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    main.setAccountListFetcherForTests(null)
+    main.setCodexDeltaFetcherForTests(null)
   }
 })

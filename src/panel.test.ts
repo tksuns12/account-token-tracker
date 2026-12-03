@@ -86,12 +86,53 @@ function makeSampleView(): DashboardView {
       totalDeltaPercent: 8,
       totalDeltaTokens: 960_000,
       totalDeltaCostUsd: 12,
-      models: {},
+      models: {
+        'claude-opus-5-5': {
+          inputTokens: 10_000,
+          outputTokens: 60_000,
+          cacheWrite5mTokens: 50_000,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 100_000,
+          totalTokens: 220_000,
+          costUsd: 3.2
+        }
+      },
       sampleCount: 4,
       firstTimestamp: w2,
       lastTimestamp: w2
     }
   }
+  state.ledger = [
+    {
+      id: 'jump-1',
+      timestamp: w2,
+      provider: 'claude',
+      accountId: 'acc-1',
+      accountLabel: 'Claude (max_20x)',
+      windowId: 'weekly',
+      windowLabel: 'Weekly (7d)',
+      windowMinutes: 10080,
+      fromPercent: 18,
+      toPercent: 21,
+      deltaPercent: 3,
+      deltaTokens: 220_000,
+      tokensPerPercent: 73_333,
+      deltaCostUsd: 3.2,
+      usdPerPercent: 1.0667,
+      models: {
+        'claude-opus-5-5': {
+          inputTokens: 10_000,
+          outputTokens: 60_000,
+          cacheWrite5mTokens: 50_000,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 100_000,
+          totalTokens: 220_000,
+          costUsd: 3.2
+        }
+      },
+      sessionTitles: ['Cache test']
+    }
+  ]
   return buildDashboardView(state, 15, now)
 }
 
@@ -116,6 +157,8 @@ test('panel renderer escapes untrusted strings and renders overview, SVG trends,
   assert.ok(overviewHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
   assert.ok(overviewHtml.includes('stacked-bar'))
   assert.ok(overviewHtml.includes('추정 월 가치 하락 의심'))
+  assert.ok(overviewHtml.includes('cache-strip'))
+  assert.ok(overviewHtml.includes('캐시 63%'))
 
   const trendsHtml = renderApi.renderApp(
     view,
@@ -125,6 +168,15 @@ test('panel renderer escapes untrusted strings and renders overview, SVG trends,
   assert.ok(trendsHtml.includes('<svg class="trend-svg"'))
   assert.ok(trendsHtml.includes('W46'))
   assert.ok(trendsHtml.includes('W47'))
+  assert.ok(trendsHtml.includes('캐시 63%'))
+
+  const ledgerHtml = renderApi.renderApp(
+    view,
+    { ...baseUi, activeTab: 'ledger', expandedLedgerIds: { 'jump-1': true } },
+    view.lastPollAt ?? undefined
+  )
+  assert.ok(ledgerHtml.includes('ledger-badges'))
+  assert.ok(ledgerHtml.includes('캐시 63%'))
 
   const emptyHtml = renderApi.renderApp(
     buildDashboardView(createEmptyState(), 15),

@@ -1,12 +1,18 @@
 import type { MessageUsageWatermark } from './claude-logs'
+import type { CodexFileWatermark } from './codex-logs'
 import {
   addModelUsage,
+  computeAggregateCacheStats,
+  computeModelCacheStats,
   createEmptyModelUsage,
+  CURRENT_PRICING_REVISION,
   estimateBlendedCostUsd,
   formatUsd,
   formatUsdCompact,
   mergeModelUsageMaps,
+  repriceModelUsageMap,
   shortenModelName,
+  type CustomPricingOverrides,
   type ModelTokenUsage
 } from './pricing'
 
@@ -52,7 +58,9 @@ export function filterModelsForWindow(
     } else if (isClaudeGptBucket) {
       if (/claude|opus|sonnet|haiku|fable|gpt|o[134]/.test(m)) out[model] = usage
     } else if (isGeminiBucket) {
-      if (m.includes('gemini') && !m.includes('argon')) out[model] = usage
+      if ((m.includes('gemini') || m.includes('orchestrator')) && !m.includes('argon')) {
+        out[model] = usage
+      }
     }
   }
   return out
@@ -137,6 +145,8 @@ export interface LedgerEntryView extends LedgerEntry {
   qualityReason: string | null
   topModelsSummary: string
   modelBreakdown: ModelBreakdownItem[]
+  cacheHitPercent: number | null
+  cacheSavingsUsd: number
 }
 
 export type PeriodGranularity = 'week' | 'month'
@@ -169,6 +179,8 @@ export interface StoredSessionBaseline {
 
 export interface TrackerState {
   version: 4
+  pricingRevision?: number
+  customPricingHash?: string
   lastPollAt: number | null
   lastError: string | null
   windows: Record<string, WindowTracker>
@@ -177,14 +189,19 @@ export interface TrackerState {
   sessionTokens: Record<string, StoredSessionBaseline>
   claudeFileOffsets: Record<string, number>
   antigravityFileOffsets: Record<string, number>
+  codexFileOffsets: Record<string, number>
   recentClaudeMessageUsage: Record<string, MessageUsageWatermark>
   recentAntigravitySteps: string[]
+  codexFileWatermarks: Record<string, CodexFileWatermark>
 }
 
 export interface ModelBreakdownItem {
   model: string
   shortName: string
   costUsd: number
+  uncachedCostUsd: number
+  cacheSavingsUsd: number
+  cacheHitPercent: number | null
   totalTokens: number
   inputTokens: number
   outputTokens: number
@@ -202,6 +219,8 @@ export interface WindowSummaryView extends WindowTracker {
   usdPerPercent: number | null
   estimated100PercentUsd: number | null
   estimatedMonthlyUsd: number | null
+  cacheHitPercent: number | null
+  cacheSavingsUsd: number
   modelBreakdown: ModelBreakdownItem[]
 }
 
@@ -218,6 +237,9 @@ export interface AccountGroupView {
   totalTrackedTokens: number
   primaryMonthlyUsd: number | null
   excludedOutlierCount: number
+  cacheHitPercent: number | null
+  uncachedCostUsd: number
+  cacheSavingsUsd: number
   modelBreakdown: ModelBreakdownItem[]
 }
 
@@ -232,6 +254,8 @@ export interface DashboardSummaryView {
   primaryStatus: DriftStatus
   validLedgerCount: number
   excludedLedgerCount: number
+  overallCacheHitPercent: number | null
+  totalCacheSavingsUsd: number
 }
 
 export type DriftStatus = 'collecting' | 'stable' | 'watch' | 'degraded'
@@ -244,6 +268,7 @@ export interface TrendChartPoint {
   deltaPercent: number
   vsBaselinePercent: number | null
   topModelsSummary: string
+  cacheHitPercent: number | null
 }
 
 export interface TrendPeriodRow {
@@ -265,6 +290,7 @@ export interface TrendPeriodRow {
   estimatedMonthlyUsd: number
   topModelsSummary: string
   modelBreakdown: ModelBreakdownItem[]
+  cacheHitPercent: number | null
   sampleCount: number
   excludedZeroCount: number
   excludedOutlierCount: number
@@ -292,6 +318,7 @@ export interface TrendSeriesSummary {
   latestUsdPerPercent: number
   latestMonthlyUsd: number
   latestDeltaPercent: number
+  latestCacheHitPercent: number | null
   previousTokensPerPercent: number | null
   previousUsdPerPercent: number | null
   previousMonthlyUsd: number | null
@@ -326,6 +353,8 @@ export interface DashboardView {
 export function createEmptyState(): TrackerState {
   return {
     version: 4,
+    pricingRevision: CURRENT_PRICING_REVISION,
+    customPricingHash: '',
     lastPollAt: null,
     lastError: null,
     windows: {},
@@ -334,8 +363,10 @@ export function createEmptyState(): TrackerState {
     sessionTokens: {},
     claudeFileOffsets: {},
     antigravityFileOffsets: {},
+    codexFileOffsets: {},
     recentClaudeMessageUsage: {},
-    recentAntigravitySteps: []
+    recentAntigravitySteps: [],
+    codexFileWatermarks: {}
   }
 }
 
@@ -536,6 +567,8 @@ export function migrateState(raw: unknown): TrackerState {
 
   return {
     version: 4,
+    pricingRevision: typeof obj.pricingRevision === 'number' ? obj.pricingRevision : 1,
+    customPricingHash: typeof obj.customPricingHash === 'string' ? obj.customPricingHash : '',
     lastPollAt: typeof obj.lastPollAt === 'number' ? obj.lastPollAt : null,
     lastError: typeof obj.lastError === 'string' ? obj.lastError : null,
     windows,
@@ -551,13 +584,82 @@ export function migrateState(raw: unknown): TrackerState {
       obj.antigravityFileOffsets && typeof obj.antigravityFileOffsets === 'object'
         ? obj.antigravityFileOffsets
         : {},
+    codexFileOffsets:
+      obj.codexFileOffsets && typeof obj.codexFileOffsets === 'object' ? obj.codexFileOffsets : {},
     recentClaudeMessageUsage:
       obj.recentClaudeMessageUsage && typeof obj.recentClaudeMessageUsage === 'object'
         ? obj.recentClaudeMessageUsage
         : {},
     recentAntigravitySteps: Array.isArray(obj.recentAntigravitySteps)
       ? obj.recentAntigravitySteps.filter((x): x is string => typeof x === 'string')
-      : []
+      : [],
+    codexFileWatermarks:
+      obj.codexFileWatermarks && typeof obj.codexFileWatermarks === 'object'
+        ? obj.codexFileWatermarks
+        : {}
+  }
+}
+
+/**
+ * Recalculates stored USD costs across windows, ledger entries, and period rollups
+ * using current pricing rules & `customPricingJson` overrides (for all detailed model breakdowns).
+ */
+export function repriceState(
+  state: TrackerState,
+  overrides?: CustomPricingOverrides,
+  customPricingHash = ''
+): TrackerState {
+  const nextWindows: Record<string, WindowTracker> = {}
+  for (const [k, w] of Object.entries(state.windows)) {
+    const hasTrackedModels = Object.keys(w.trackedModels).length > 0
+    const hasPendingModels = Object.keys(w.pendingModels).length > 0
+    const trackedRepriced = hasTrackedModels
+      ? repriceModelUsageMap(w.trackedModels, overrides)
+      : null
+    const pendingRepriced = hasPendingModels
+      ? repriceModelUsageMap(w.pendingModels, overrides)
+      : null
+    nextWindows[k] = {
+      ...w,
+      trackedModels: trackedRepriced ? trackedRepriced.models : w.trackedModels,
+      trackedCostUsd: trackedRepriced ? trackedRepriced.totalCostUsd : w.trackedCostUsd,
+      pendingModels: pendingRepriced ? pendingRepriced.models : w.pendingModels,
+      pendingCostUsd: pendingRepriced ? pendingRepriced.totalCostUsd : w.pendingCostUsd
+    }
+  }
+
+  const nextLedger: LedgerEntry[] = state.ledger.map((e) => {
+    if (Object.keys(e.models).length === 0) return e
+    const repriced = repriceModelUsageMap(e.models, overrides)
+    return {
+      ...e,
+      models: repriced.models,
+      deltaCostUsd: repriced.totalCostUsd,
+      usdPerPercent: e.deltaPercent > 0 ? repriced.totalCostUsd / e.deltaPercent : 0
+    }
+  })
+
+  const nextPeriodStats: Record<string, PeriodStat> = {}
+  for (const [k, s] of Object.entries(state.periodStats)) {
+    if (Object.keys(s.models).length === 0) {
+      nextPeriodStats[k] = s
+      continue
+    }
+    const repriced = repriceModelUsageMap(s.models, overrides)
+    nextPeriodStats[k] = {
+      ...s,
+      models: repriced.models,
+      totalDeltaCostUsd: repriced.totalCostUsd
+    }
+  }
+
+  return {
+    ...state,
+    pricingRevision: CURRENT_PRICING_REVISION,
+    customPricingHash,
+    windows: nextWindows,
+    ledger: nextLedger,
+    periodStats: nextPeriodStats
   }
 }
 
@@ -623,7 +725,8 @@ export function formatProviderName(provider: string): string {
 }
 
 export function buildModelBreakdown(
-  models: Record<string, ModelTokenUsage> | undefined
+  models: Record<string, ModelTokenUsage> | undefined,
+  overrides?: CustomPricingOverrides
 ): ModelBreakdownItem[] {
   if (!models) return []
   const entries = Object.entries(models).filter(([, u]) => u.totalTokens > 0 || u.costUsd > 0)
@@ -638,10 +741,14 @@ export function buildModelBreakdown(
           : totalTokens > 0
             ? (u.totalTokens / totalTokens) * 100
             : 0
+      const cacheStats = computeModelCacheStats(model, u, overrides)
       return {
         model,
         shortName: shortenModelName(model),
         costUsd: u.costUsd,
+        uncachedCostUsd: cacheStats.uncachedCostUsd,
+        cacheSavingsUsd: cacheStats.cacheSavingsUsd,
+        cacheHitPercent: cacheStats.cacheHitPercent,
         totalTokens: u.totalTokens,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
@@ -911,7 +1018,9 @@ export function applySnapshot(
   nextClaudeFileOffsets?: Record<string, number>,
   nextAntigravityFileOffsets?: Record<string, number>,
   nextClaudeMessageUsage?: Record<string, MessageUsageWatermark>,
-  nextAntigravitySteps?: string[]
+  nextAntigravitySteps?: string[],
+  nextCodexFileOffsets?: Record<string, number>,
+  nextCodexFileWatermarks?: Record<string, CodexFileWatermark>
 ): TrackerState {
   const isBaseline = prevState.lastPollAt === null
   const nextSessionTokens: Record<string, StoredSessionBaseline> = { ...prevState.sessionTokens }
@@ -1163,6 +1272,8 @@ export function applySnapshot(
 
   return {
     version: 4,
+    pricingRevision: prevState.pricingRevision ?? CURRENT_PRICING_REVISION,
+    customPricingHash: prevState.customPricingHash ?? '',
     lastPollAt: now,
     lastError: null,
     windows: nextWindows,
@@ -1171,8 +1282,10 @@ export function applySnapshot(
     sessionTokens: nextSessionTokens,
     claudeFileOffsets: nextClaudeFileOffsets ?? prevState.claudeFileOffsets,
     antigravityFileOffsets: nextAntigravityFileOffsets ?? prevState.antigravityFileOffsets,
+    codexFileOffsets: nextCodexFileOffsets ?? prevState.codexFileOffsets,
     recentClaudeMessageUsage: nextClaudeMessageUsage ?? prevState.recentClaudeMessageUsage,
-    recentAntigravitySteps: nextAntigravitySteps ?? prevState.recentAntigravitySteps
+    recentAntigravitySteps: nextAntigravitySteps ?? prevState.recentAntigravitySteps,
+    codexFileWatermarks: nextCodexFileWatermarks ?? prevState.codexFileWatermarks
   }
 }
 
@@ -1188,7 +1301,10 @@ function median(values: number[]): number {
  * or `outlier` (historical backfill spike > $100/1% or > 5x series median).
  * Raw entries are never deleted; trend and summary calculations exclude non-valid entries.
  */
-export function classifyLedgerEntries(ledger: LedgerEntry[]): LedgerEntryView[] {
+export function classifyLedgerEntries(
+  ledger: LedgerEntry[],
+  overrides?: CustomPricingOverrides
+): LedgerEntryView[] {
   const saneRatesBySeries = new Map<string, number[]>()
 
   for (const e of ledger) {
@@ -1237,12 +1353,15 @@ export function classifyLedgerEntries(ledger: LedgerEntry[]): LedgerEntryView[] 
       qualityReason = `이상치 (중앙값 ${formatUsd(seriesMedian)}/1% 대비 ${(rate / seriesMedian).toFixed(1)}배)`
     }
 
+    const cacheStats = computeAggregateCacheStats(e.models, overrides)
     return {
       ...e,
       quality,
       qualityReason,
       topModelsSummary: summarizeTopModels(e.models, 2),
-      modelBreakdown: buildModelBreakdown(e.models)
+      modelBreakdown: buildModelBreakdown(e.models, overrides),
+      cacheHitPercent: cacheStats.cacheHitPercent,
+      cacheSavingsUsd: cacheStats.cacheSavingsUsd
     }
   })
 }
@@ -1274,7 +1393,8 @@ function buildTrendsForGranularity(
   periodStats: Record<string, PeriodStat>,
   ledgerViews: LedgerEntryView[],
   periodType: PeriodGranularity,
-  nerfAlertDropPercent: number
+  nerfAlertDropPercent: number,
+  overrides?: CustomPricingOverrides
 ): { series: TrendSeriesSummary[]; rows: TrendPeriodRow[] } {
   // Index raw classified ledger entries by period key so we can compute outlier-free rollups
   const ledgerByPeriodKey = new Map<string, LedgerEntryView[]>()
@@ -1414,6 +1534,7 @@ function buildTrendsForGranularity(
       const mUsd = monthlyUsdRates[idx]
       const pRate = primaryRates[idx]
       const prevPrimary = idx > 0 ? primaryRates[idx - 1] : null
+      const cacheStats = computeAggregateCacheStats(b.effectiveModels, overrides)
       return {
         key: s.key,
         periodType: s.periodType,
@@ -1432,7 +1553,8 @@ function buildTrendsForGranularity(
         estimated100PercentUsd: uRate * 100,
         estimatedMonthlyUsd: mUsd,
         topModelsSummary: summarizeTopModels(b.effectiveModels, 2),
-        modelBreakdown: buildModelBreakdown(b.effectiveModels),
+        modelBreakdown: buildModelBreakdown(b.effectiveModels, overrides),
+        cacheHitPercent: cacheStats.cacheHitPercent,
         sampleCount: b.effectiveSampleCount,
         excludedZeroCount: b.excludedZeroCount,
         excludedOutlierCount: b.excludedOutlierCount,
@@ -1479,9 +1601,11 @@ function buildTrendsForGranularity(
       tokensPerPercent: r.tokensPerPercent,
       deltaPercent: r.totalDeltaPercent,
       vsBaselinePercent: r.baselineChangePercent,
-      topModelsSummary: r.topModelsSummary
+      topModelsSummary: r.topModelsSummary,
+      cacheHitPercent: r.cacheHitPercent
     }))
 
+    const latestRow = seriesRows[seriesRows.length - 1]
     series.push({
       seriesKey,
       periodType,
@@ -1500,6 +1624,7 @@ function buildTrendsForGranularity(
       latestUsdPerPercent: latestUsdRate,
       latestMonthlyUsd,
       latestDeltaPercent: latestBucket.effectiveDeltaPercent,
+      latestCacheHitPercent: latestRow?.cacheHitPercent ?? null,
       previousTokensPerPercent: prevTokenRate,
       previousUsdPerPercent: prevUsdRate,
       previousMonthlyUsd: prevMonthlyUsd,
@@ -1532,9 +1657,10 @@ function buildTrendsForGranularity(
 export function buildDashboardView(
   state: TrackerState,
   nerfAlertDropPercent = 15,
-  now = Date.now()
+  now = Date.now(),
+  overrides?: CustomPricingOverrides
 ): DashboardView {
-  const ledgerViews = classifyLedgerEntries(state.ledger)
+  const ledgerViews = classifyLedgerEntries(state.ledger, overrides)
 
   const ledgerByWindowKey = new Map<string, LedgerEntryView[]>()
   for (const e of ledgerViews) {
@@ -1605,7 +1731,8 @@ export function buildDashboardView(
         usdPerPercent !== null && isMonthlyEligible
           ? estimateMonthlyUsd(usdPerPercent, w.windowMinutes, w.windowId, w.windowLabel)
           : null
-      const modelBreakdown = buildModelBreakdown(effectiveModels)
+      const modelBreakdown = buildModelBreakdown(effectiveModels, overrides)
+      const windowCacheStats = computeAggregateCacheStats(effectiveModels, overrides)
 
       return {
         ...w,
@@ -1621,6 +1748,8 @@ export function buildDashboardView(
         usdPerPercent,
         estimated100PercentUsd,
         estimatedMonthlyUsd,
+        cacheHitPercent: windowCacheStats.cacheHitPercent,
+        cacheSavingsUsd: windowCacheStats.cacheSavingsUsd,
         modelBreakdown
       }
     })
@@ -1668,6 +1797,7 @@ export function buildDashboardView(
 
       const primaryWin =
         accWindows.find((w) => w.isMonthlyEligible && w.estimatedMonthlyUsd !== null) ?? null
+      const accCacheStats = computeAggregateCacheStats(combinedModels, overrides)
 
       return {
         key: accKey,
@@ -1682,7 +1812,10 @@ export function buildDashboardView(
         totalTrackedTokens,
         primaryMonthlyUsd: primaryWin?.estimatedMonthlyUsd ?? null,
         excludedOutlierCount,
-        modelBreakdown: buildModelBreakdown(combinedModels)
+        cacheHitPercent: accCacheStats.cacheHitPercent,
+        uncachedCostUsd: accCacheStats.uncachedCostUsd,
+        cacheSavingsUsd: accCacheStats.cacheSavingsUsd,
+        modelBreakdown: buildModelBreakdown(combinedModels, overrides)
       }
     })
     .sort((a, b) => {
@@ -1697,13 +1830,15 @@ export function buildDashboardView(
     state.periodStats,
     ledgerViews,
     'week',
-    nerfAlertDropPercent
+    nerfAlertDropPercent,
+    overrides
   )
   const monthly = buildTrendsForGranularity(
     state.periodStats,
     ledgerViews,
     'month',
-    nerfAlertDropPercent
+    nerfAlertDropPercent,
+    overrides
   )
 
   const degradedAlerts = [
@@ -1727,6 +1862,22 @@ export function buildDashboardView(
       monthly.series.find((s) => s.seriesKey === primary.key)
     : undefined
 
+  let overallPromptTokens = 0
+  let overallCacheReadTokens = 0
+  let totalCacheSavingsUsd = 0
+  for (const acc of accounts) {
+    totalCacheSavingsUsd += acc.cacheSavingsUsd
+    for (const m of acc.modelBreakdown) {
+      const prompt = m.inputTokens + m.cacheReadTokens + m.cacheWriteTokens
+      if (prompt > 0) {
+        overallPromptTokens += prompt
+        overallCacheReadTokens += m.cacheReadTokens
+      }
+    }
+  }
+  const overallCacheHitPercent =
+    overallPromptTokens > 0 ? (overallCacheReadTokens / overallPromptTokens) * 100 : null
+
   const validLedgerCount = ledgerViews.filter((e) => e.quality === 'valid').length
   const summary: DashboardSummaryView = {
     totalTrackedCostUsd: accounts.reduce((sum, a) => sum + a.totalTrackedCostUsd, 0),
@@ -1738,7 +1889,9 @@ export function buildDashboardView(
     primaryLabel: primary ? `${formatProviderName(primary.provider)}` : null,
     primaryStatus: primarySeries?.status ?? 'collecting',
     validLedgerCount,
-    excludedLedgerCount: ledgerViews.length - validLedgerCount
+    excludedLedgerCount: ledgerViews.length - validLedgerCount,
+    overallCacheHitPercent,
+    totalCacheSavingsUsd
   }
 
   let statusBarText = 'Token Tracker'
@@ -1790,8 +1943,11 @@ export function buildDashboardView(
   }
 }
 
-export function buildLedgerCsv(ledger: LedgerEntry[]): string {
-  const views = classifyLedgerEntries(ledger)
+export function buildLedgerCsv(
+  ledger: LedgerEntry[],
+  overrides?: CustomPricingOverrides
+): string {
+  const views = classifyLedgerEntries(ledger, overrides)
   const header = [
     'timestamp',
     'provider',
@@ -1804,6 +1960,8 @@ export function buildLedgerCsv(ledger: LedgerEntry[]): string {
     'usd_per_1pct',
     'delta_tokens',
     'tokens_per_1pct',
+    'cache_hit_pct',
+    'cache_savings_usd',
     'quality',
     'models',
     'sessions'
@@ -1827,6 +1985,8 @@ export function buildLedgerCsv(ledger: LedgerEntry[]): string {
       e.usdPerPercent.toFixed(4),
       e.deltaTokens,
       e.tokensPerPercent,
+      e.cacheHitPercent !== null ? e.cacheHitPercent.toFixed(1) : '',
+      e.cacheSavingsUsd > 0 ? e.cacheSavingsUsd.toFixed(4) : '',
       e.quality,
       summarizeTopModels(e.models, 5),
       e.sessionTitles.join(' | ')
@@ -1850,6 +2010,7 @@ export function buildTrendsCsv(rows: TrendPeriodRow[]): string {
     'estimated_monthly_usd',
     'usd_per_1pct',
     'tracked_tokens',
+    'cache_hit_pct',
     'top_models',
     'prev_change_pct',
     'baseline_change_pct',
@@ -1876,6 +2037,7 @@ export function buildTrendsCsv(rows: TrendPeriodRow[]): string {
       r.estimatedMonthlyUsd.toFixed(2),
       r.usdPerPercent.toFixed(4),
       r.totalDeltaTokens,
+      r.cacheHitPercent !== null ? r.cacheHitPercent.toFixed(1) : null,
       r.topModelsSummary,
       r.prevChangePercent !== null ? r.prevChangePercent.toFixed(1) : null,
       r.baselineChangePercent !== null ? r.baselineChangePercent.toFixed(1) : null,
