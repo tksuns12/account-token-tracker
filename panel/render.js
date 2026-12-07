@@ -359,15 +359,43 @@
     const tone = percentTone(w.currentPercent)
     const pct = Math.max(0, Math.min(100, Math.round(w.currentPercent)))
     const resetLabel = w.resetCountdownText || w.resetDescription || ''
-    const hasActivity = w.trackedDeltaPercent > 0 || w.trackedCostUsd > 0 || w.trackedTokens > 0
-    const spendText =
-      w.trackedCostUsd > 0
-        ? `${formatUsd(w.trackedCostUsd)} · ${formatTokens(w.trackedTokens)}`
-        : `${formatTokens(w.trackedTokens)} tok`
-    const deltaPart = w.trackedDeltaPercent > 0 ? `Δ+${w.trackedDeltaPercent}% · ` : ''
+    const cumCost = typeof w.cumulativeCostUsd === 'number' ? w.cumulativeCostUsd : w.trackedCostUsd
+    const cumTokens = typeof w.cumulativeTokens === 'number' ? w.cumulativeTokens : w.trackedTokens
+    const cumDelta =
+      typeof w.cumulativeDeltaPercent === 'number'
+        ? w.cumulativeDeltaPercent
+        : w.trackedDeltaPercent
+    const hasCycleActivity = w.trackedDeltaPercent > 0 || w.trackedCostUsd > 0 || w.trackedTokens > 0
+    const hasPriorCycles = cumCost > w.trackedCostUsd + 0.0001 || cumTokens > w.trackedTokens
+    const hasAnyActivity = hasCycleActivity || hasPriorCycles
+
+    let leftText = ''
+    if (hasPriorCycles) {
+      const cyclePart =
+        w.trackedCostUsd > 0
+          ? `주기 ${formatUsd(w.trackedCostUsd)}`
+          : w.trackedTokens > 0
+            ? `주기 ${formatTokens(w.trackedTokens)}`
+            : '새 주기'
+      const cumPart =
+        cumCost > 0 ? `누적 ${formatUsd(cumCost)}` : `누적 ${formatTokens(cumTokens)}`
+      leftText = `${cyclePart} · ${cumPart}`
+    } else if (hasCycleActivity) {
+      const spendText =
+        w.trackedCostUsd > 0
+          ? `${formatUsd(w.trackedCostUsd)} · ${formatTokens(w.trackedTokens)}`
+          : `${formatTokens(w.trackedTokens)} tok`
+      const deltaPart = w.trackedDeltaPercent > 0 ? `Δ+${w.trackedDeltaPercent}% · ` : ''
+      leftText = `${deltaPart}${spendText}`
+    }
+
+    const metaTitle = hasAnyActivity
+      ? `전체 누적 ${formatUsd(cumCost)} (${formatTokens(cumTokens)} tok · Δ+${cumDelta}%) · 이번 주기 ${formatUsd(w.trackedCostUsd)} (${formatTokens(w.trackedTokens)} tok · Δ+${w.trackedDeltaPercent}%)`
+      : ''
+
     const monthlyPart =
       w.isMonthlyEligible && w.estimatedMonthlyUsd !== null
-        ? `<span class="pill tone-accent num">~${escapeHtml(formatUsdCompact(w.estimatedMonthlyUsd))}/월</span>`
+        ? `<span class="pill tone-accent num" title="최근 유효 구간 기준 추정 월 가치 (쿼터 리셋 시에도 유지)">~${escapeHtml(formatUsdCompact(w.estimatedMonthlyUsd))}/월</span>`
         : ''
 
     return `
@@ -383,9 +411,9 @@
           <div class="progress-fill tone-${tone}" style="width:${pct}%"></div>
         </div>
         ${
-          hasActivity || monthlyPart
-            ? `<div class="window-meta num">
-                <span>${hasActivity ? escapeHtml(`${deltaPart}${spendText}`) : ''}</span>
+          hasAnyActivity || monthlyPart
+            ? `<div class="window-meta num" ${metaTitle ? `title="${escapeHtml(metaTitle)}"` : ''}>
+                <span>${leftText ? escapeHtml(leftText) : ''}</span>
                 ${monthlyPart}
               </div>`
             : ''
@@ -397,16 +425,15 @@
   function renderAccountCard(acc, expandedIdleAccounts) {
     const allWindows = acc.windows || []
     const canCollapseIdle = allWindows.length >= 2
-    const activeWindows = canCollapseIdle
-      ? allWindows.filter(
-          (w) => w.currentPercent > 0 || w.trackedTokens > 0 || w.trackedCostUsd > 0
-        )
-      : allWindows
-    const idleWindows = canCollapseIdle
-      ? allWindows.filter(
-          (w) => w.currentPercent === 0 && w.trackedTokens === 0 && w.trackedCostUsd === 0
-        )
-      : []
+    const isWindowUsed = (w) =>
+      w.currentPercent > 0 ||
+      w.trackedTokens > 0 ||
+      w.trackedCostUsd > 0 ||
+      (w.cumulativeCostUsd || 0) > 0 ||
+      (w.cumulativeTokens || 0) > 0 ||
+      w.estimatedMonthlyUsd !== null
+    const activeWindows = canCollapseIdle ? allWindows.filter(isWindowUsed) : allWindows
+    const idleWindows = canCollapseIdle ? allWindows.filter((w) => !isWindowUsed(w)) : []
 
     const primaryWindows = activeWindows.length > 0 ? activeWindows : allWindows
     const collapsibleIdle = activeWindows.length > 0 ? idleWindows : []
@@ -437,7 +464,7 @@
               ${escapeHtml(acc.providerName)} · ${acc.isActiveAccount ? '활성 계정' : '비활성'}${acc.excludedOutlierCount > 0 ? ` · 이상치 ${acc.excludedOutlierCount}건 제외` : ''}
             </div>
           </div>
-          <div class="card-right">
+          <div class="card-right" title="쿼터 리셋과 무관하게 유지되는 전체 누적 API 가치">
             <span class="card-cost num">${escapeHtml(costLabel)}</span>
             ${acc.totalTrackedTokens > 0 ? `<span class="card-subtitle num">${escapeHtml(formatTokens(acc.totalTrackedTokens))} tok</span>` : ''}
           </div>
@@ -973,7 +1000,7 @@
 
       <footer class="footer">
         <span>모델 단가 · 경고 기준은 플러그인 설정에서 변경</span>
-        <span class="mono">v0.4.2</span>
+        <span class="mono">v0.4.3</span>
       </footer>
     `
   }

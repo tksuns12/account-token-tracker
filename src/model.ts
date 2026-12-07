@@ -114,6 +114,10 @@ export interface WindowTracker {
   pendingCostUsd: number
   trackedModels: Record<string, ModelTokenUsage>
   pendingModels: Record<string, ModelTokenUsage>
+  /** Un-ticked pending usage carried over when a quota window resets before the next +1% jump. */
+  archivedPendingTokens?: number
+  archivedPendingCostUsd?: number
+  archivedPendingModels?: Record<string, ModelTokenUsage>
   firstSeenAt: number
   lastUpdatedAt: number
 }
@@ -219,6 +223,11 @@ export interface WindowSummaryView extends WindowTracker {
   usdPerPercent: number | null
   estimated100PercentUsd: number | null
   estimatedMonthlyUsd: number | null
+  /** Reset-proof all-time cumulative stats across all quota cycles for this window. */
+  cumulativeDeltaPercent: number
+  cumulativeTokens: number
+  cumulativeCostUsd: number
+  cumulativeModels: Record<string, ModelTokenUsage>
   cacheHitPercent: number | null
   cacheSavingsUsd: number
   modelBreakdown: ModelBreakdownItem[]
@@ -235,6 +244,8 @@ export interface AccountGroupView {
   windows: WindowSummaryView[]
   totalTrackedCostUsd: number
   totalTrackedTokens: number
+  cycleTrackedCostUsd: number
+  cycleTrackedTokens: number
   primaryMonthlyUsd: number | null
   excludedOutlierCount: number
   cacheHitPercent: number | null
@@ -539,7 +550,19 @@ export function migrateState(raw: unknown): TrackerState {
       trackedCostUsd: typeof w.trackedCostUsd === 'number' ? w.trackedCostUsd : 0,
       pendingCostUsd: typeof w.pendingCostUsd === 'number' ? w.pendingCostUsd : 0,
       trackedModels: w.trackedModels && typeof w.trackedModels === 'object' ? w.trackedModels : {},
-      pendingModels: w.pendingModels && typeof w.pendingModels === 'object' ? w.pendingModels : {}
+      pendingModels: w.pendingModels && typeof w.pendingModels === 'object' ? w.pendingModels : {},
+      archivedPendingTokens:
+        typeof w.archivedPendingTokens === 'number' && Number.isFinite(w.archivedPendingTokens)
+          ? w.archivedPendingTokens
+          : 0,
+      archivedPendingCostUsd:
+        typeof w.archivedPendingCostUsd === 'number' && Number.isFinite(w.archivedPendingCostUsd)
+          ? w.archivedPendingCostUsd
+          : 0,
+      archivedPendingModels:
+        w.archivedPendingModels && typeof w.archivedPendingModels === 'object'
+          ? w.archivedPendingModels
+          : {}
     }
   }
 
@@ -613,18 +636,27 @@ export function repriceState(
   for (const [k, w] of Object.entries(state.windows)) {
     const hasTrackedModels = Object.keys(w.trackedModels).length > 0
     const hasPendingModels = Object.keys(w.pendingModels).length > 0
+    const archivedModels = w.archivedPendingModels ?? {}
+    const hasArchivedModels = Object.keys(archivedModels).length > 0
     const trackedRepriced = hasTrackedModels
       ? repriceModelUsageMap(w.trackedModels, overrides)
       : null
     const pendingRepriced = hasPendingModels
       ? repriceModelUsageMap(w.pendingModels, overrides)
       : null
+    const archivedRepriced = hasArchivedModels
+      ? repriceModelUsageMap(archivedModels, overrides)
+      : null
     nextWindows[k] = {
       ...w,
       trackedModels: trackedRepriced ? trackedRepriced.models : w.trackedModels,
       trackedCostUsd: trackedRepriced ? trackedRepriced.totalCostUsd : w.trackedCostUsd,
       pendingModels: pendingRepriced ? pendingRepriced.models : w.pendingModels,
-      pendingCostUsd: pendingRepriced ? pendingRepriced.totalCostUsd : w.pendingCostUsd
+      pendingCostUsd: pendingRepriced ? pendingRepriced.totalCostUsd : w.pendingCostUsd,
+      archivedPendingModels: archivedRepriced ? archivedRepriced.models : archivedModels,
+      archivedPendingCostUsd: archivedRepriced
+        ? archivedRepriced.totalCostUsd
+        : (w.archivedPendingCostUsd ?? 0)
     }
   }
 
@@ -1168,6 +1200,15 @@ export function applySnapshot(
     const titles = sample.isActiveAccount ? (sessionTitlesByProvider[sample.provider] ?? []) : []
 
     if (!existing || isQuotaReset(existing, sample)) {
+      const carryTokens = existing
+        ? (existing.archivedPendingTokens ?? 0) + existing.pendingTokens
+        : 0
+      const carryCostUsd = existing
+        ? (existing.archivedPendingCostUsd ?? 0) + existing.pendingCostUsd
+        : 0
+      const carryModels = existing
+        ? mergeModelUsageMaps(existing.archivedPendingModels ?? {}, existing.pendingModels)
+        : {}
       nextWindows[key] = {
         key,
         provider: sample.provider,
@@ -1189,6 +1230,9 @@ export function applySnapshot(
         pendingCostUsd: 0,
         trackedModels: {},
         pendingModels: {},
+        archivedPendingTokens: carryTokens,
+        archivedPendingCostUsd: carryCostUsd,
+        archivedPendingModels: carryModels,
         firstSeenAt: now,
         lastUpdatedAt: now
       }
@@ -1389,13 +1433,15 @@ interface EffectivePeriodBucket {
   hasValidUsd: boolean
 }
 
-function buildTrendsForGranularity(
+const MIN_ROLLING_DELTA_PERCENT = 10
+const MAX_ROLLING_WEEK_BUCKETS = 4
+
+function collectEffectiveBucketsBySeries(
   periodStats: Record<string, PeriodStat>,
   ledgerViews: LedgerEntryView[],
   periodType: PeriodGranularity,
-  nerfAlertDropPercent: number,
-  overrides?: CustomPricingOverrides
-): { series: TrendSeriesSummary[]; rows: TrendPeriodRow[] } {
+  monthlyEligibleOnly: boolean
+): Map<string, EffectivePeriodBucket[]> {
   // Index raw classified ledger entries by period key so we can compute outlier-free rollups
   const ledgerByPeriodKey = new Map<string, LedgerEntryView[]>()
   for (const entry of ledgerViews) {
@@ -1412,15 +1458,17 @@ function buildTrendsForGranularity(
 
   for (const stat of Object.values(periodStats)) {
     if (stat.periodType !== periodType || stat.totalDeltaPercent <= 0) continue
-    // Exclude short-term burst windows (e.g. 5h) that are subordinate to weekly/monthly caps
-    if (!isMonthlyValueEligibleWindow(stat.windowMinutes, stat.windowId, stat.windowLabel)) {
+    if (
+      monthlyEligibleOnly &&
+      !isMonthlyValueEligibleWindow(stat.windowMinutes, stat.windowId, stat.windowLabel)
+    ) {
       continue
     }
 
     const rawEntries = ledgerByPeriodKey.get(stat.key)
     let bucket: EffectivePeriodBucket
 
-    if (rawEntries && rawEntries.length > 0) {
+    if (rawEntries && rawEntries.length > 0 && rawEntries.length >= stat.sampleCount) {
       let validDeltaPct = 0
       let validTokens = 0
       let validCost = 0
@@ -1469,6 +1517,45 @@ function buildTrendsForGranularity(
           hasValidUsd: false
         }
       }
+    } else if (rawEntries && rawEntries.length > 0) {
+      // Partial ledger coverage (older entries aged out of ring buffer): subtract only known bad entries from permanent rollup
+      let badDeltaPct = 0
+      let badTokens = 0
+      let badCost = 0
+      let zeroCount = 0
+      let outlierCount = 0
+
+      for (const e of rawEntries) {
+        if (e.quality === 'zero_cost') {
+          zeroCount++
+          badDeltaPct += e.deltaPercent
+          badTokens += e.deltaTokens
+        } else if (e.quality === 'outlier') {
+          outlierCount++
+          badDeltaPct += e.deltaPercent
+          badTokens += e.deltaTokens
+          badCost += e.deltaCostUsd
+        }
+      }
+
+      const adjDeltaPct = Math.max(0, stat.totalDeltaPercent - badDeltaPct)
+      const adjTokens = Math.max(0, stat.totalDeltaTokens - badTokens)
+      const adjCost = Math.max(0, stat.totalDeltaCostUsd - badCost)
+      const adjRate = adjDeltaPct > 0 ? adjCost / adjDeltaPct : 0
+      const isOutlierRollup = adjRate > MAX_SANE_USD_PER_PERCENT
+      const hasValidUsd = adjDeltaPct > 0 && adjCost > 0 && !isOutlierRollup
+
+      bucket = {
+        stat,
+        effectiveDeltaPercent: adjDeltaPct > 0 ? adjDeltaPct : stat.totalDeltaPercent,
+        effectiveDeltaTokens: adjDeltaPct > 0 ? adjTokens : stat.totalDeltaTokens,
+        effectiveCostUsd: hasValidUsd ? adjCost : 0,
+        effectiveModels: hasValidUsd ? stat.models : {},
+        effectiveSampleCount: Math.max(1, stat.sampleCount - zeroCount - outlierCount),
+        excludedZeroCount: zeroCount,
+        excludedOutlierCount: isOutlierRollup ? stat.sampleCount : outlierCount,
+        hasValidUsd
+      }
     } else {
       // Historical period aged out of raw ledger: validate permanent periodStats sanity
       const rawUsdRate =
@@ -1494,11 +1581,26 @@ function buildTrendsForGranularity(
     bySeries.set(seriesKey, list)
   }
 
+  for (const list of bySeries.values()) {
+    list.sort((a, b) => a.stat.periodKey.localeCompare(b.stat.periodKey))
+  }
+
+  return bySeries
+}
+
+function buildTrendsForGranularity(
+  periodStats: Record<string, PeriodStat>,
+  ledgerViews: LedgerEntryView[],
+  periodType: PeriodGranularity,
+  nerfAlertDropPercent: number,
+  overrides?: CustomPricingOverrides
+): { series: TrendSeriesSummary[]; rows: TrendPeriodRow[] } {
+  const bySeries = collectEffectiveBucketsBySeries(periodStats, ledgerViews, periodType, true)
+
   const series: TrendSeriesSummary[] = []
   const rows: TrendPeriodRow[] = []
 
   for (const [seriesKey, allBuckets] of bySeries.entries()) {
-    allBuckets.sort((a, b) => a.stat.periodKey.localeCompare(b.stat.periodKey))
 
     const usdBuckets = allBuckets.filter((b) => b.hasValidUsd)
     const useUsd = usdBuckets.length > 0
@@ -1670,6 +1772,20 @@ export function buildDashboardView(
     ledgerByWindowKey.set(key, list)
   }
 
+  // Build outlier-free permanent history maps for all windows so resets never erase cumulative spend or $/mo
+  const allMonthBucketsByWindow = collectEffectiveBucketsBySeries(
+    state.periodStats,
+    ledgerViews,
+    'month',
+    false
+  )
+  const allWeekBucketsByWindow = collectEffectiveBucketsBySeries(
+    state.periodStats,
+    ledgerViews,
+    'week',
+    false
+  )
+
   const windows: WindowSummaryView[] = Object.values(state.windows)
     .map((w) => {
       const isMonthlyEligible = isMonthlyValueEligibleWindow(
@@ -1709,30 +1825,112 @@ export function buildDashboardView(
         effectiveModels = sumModels
       }
 
-      const tokensPerPercent =
-        effectiveDeltaPercent > 0 ? Math.round(effectiveTokens / effectiveDeltaPercent) : null
-      const estimated100PercentTokens =
-        tokensPerPercent !== null ? tokensPerPercent * 100 : null
+      // Compute reset-proof all-time cumulative stats from permanent monthly (or weekly) rollups + pending
+      const monthBuckets = allMonthBucketsByWindow.get(w.key) ?? []
+      const weekBuckets = allWeekBucketsByWindow.get(w.key) ?? []
+      const cumulativeSource = monthBuckets.length > 0 ? monthBuckets : weekBuckets
+      const validUsdCum = cumulativeSource.filter((b) => b.hasValidUsd)
+      const activeCumBuckets =
+        validUsdCum.length > 0
+          ? validUsdCum
+          : cumulativeSource.filter((b) => b.effectiveDeltaTokens > 0)
 
-      // Compute $/1% from valid priced delta (excluding pending un-ticked spend when cycle has valid entries)
-      let usdPerPercent: number | null = null
-      if (excludedOutlierCount > 0) {
-        const validCycle = cycleEntries.filter((e) => e.quality === 'valid')
-        const validDelta = validCycle.reduce((s, e) => s + e.deltaPercent, 0)
-        const validCost = validCycle.reduce((s, e) => s + e.deltaCostUsd, 0)
-        usdPerPercent = validDelta > 0 && validCost > 0 ? validCost / validDelta : null
-      } else if (effectiveDeltaPercent > 0 && effectiveCostUsd > 0) {
-        const rawRate = effectiveCostUsd / effectiveDeltaPercent
-        usdPerPercent = rawRate <= MAX_SANE_USD_PER_PERCENT ? rawRate : null
+      const archivedTokens = w.archivedPendingTokens ?? 0
+      const archivedCostUsd = w.archivedPendingCostUsd ?? 0
+      const archivedModels = w.archivedPendingModels ?? {}
+
+      let cumulativeDeltaPercent = effectiveDeltaPercent
+      let cumulativeTokens = effectiveTokens + archivedTokens
+      let cumulativeCostUsd = effectiveCostUsd + archivedCostUsd
+      let cumulativeModels = mergeModelUsageMaps(effectiveModels, archivedModels)
+
+      if (activeCumBuckets.length > 0) {
+        let histDelta = 0
+        let histTokens = 0
+        let histCost = 0
+        let histModels: Record<string, ModelTokenUsage> = {}
+        for (const b of activeCumBuckets) {
+          histDelta += b.effectiveDeltaPercent
+          histTokens += b.effectiveDeltaTokens
+          histCost += b.effectiveCostUsd
+          histModels = mergeModelUsageMaps(histModels, b.effectiveModels)
+        }
+        const mergedWithPending = mergeModelUsageMaps(
+          mergeModelUsageMaps(histModels, w.pendingModels),
+          archivedModels
+        )
+        cumulativeDeltaPercent = histDelta
+        cumulativeTokens = histTokens + w.pendingTokens + archivedTokens
+        cumulativeCostUsd = histCost + w.pendingCostUsd + archivedCostUsd
+        cumulativeModels =
+          Object.keys(mergedWithPending).length > 0 ? mergedWithPending : effectiveModels
       }
 
+      // Compute stable $/1% and tok/1% from recent rolling valid weekly buckets (never resets to null on quota reset,
+      // and never includes un-ticked pendingCostUsd in the numerator).
+      const rateSource = weekBuckets.length > 0 ? weekBuckets : monthBuckets
+      const validRateBuckets = rateSource.filter((b) => b.hasValidUsd && b.effectiveDeltaPercent > 0)
+
+      let usdPerPercent: number | null = null
+      let tokensPerPercent: number | null = null
+
+      if (validRateBuckets.length > 0) {
+        let rollDelta = 0
+        let rollCost = 0
+        let rollTokens = 0
+        let count = 0
+        for (let i = validRateBuckets.length - 1; i >= 0; i--) {
+          const b = validRateBuckets[i]
+          rollDelta += b.effectiveDeltaPercent
+          rollCost += b.effectiveCostUsd
+          rollTokens += b.effectiveDeltaTokens
+          count++
+          if (rollDelta >= MIN_ROLLING_DELTA_PERCENT || count >= MAX_ROLLING_WEEK_BUCKETS) {
+            break
+          }
+        }
+        if (rollDelta > 0 && rollCost > 0) {
+          const rate = rollCost / rollDelta
+          if (rate <= MAX_SANE_USD_PER_PERCENT) {
+            usdPerPercent = rate
+          }
+          tokensPerPercent = Math.round(rollTokens / rollDelta)
+        }
+      }
+
+      // Fallback to current cycle completed jumps when no permanent periodStats exist yet
+      if (usdPerPercent === null) {
+        if (excludedOutlierCount > 0) {
+          const validCycle = cycleEntries.filter((e) => e.quality === 'valid')
+          const validDelta = validCycle.reduce((s, e) => s + e.deltaPercent, 0)
+          const validCost = validCycle.reduce((s, e) => s + e.deltaCostUsd, 0)
+          const validTokens = validCycle.reduce((s, e) => s + e.deltaTokens, 0)
+          if (validDelta > 0 && validCost > 0) {
+            usdPerPercent = validCost / validDelta
+            tokensPerPercent = Math.round(validTokens / validDelta)
+          }
+        } else if (effectiveDeltaPercent > 0) {
+          const completedCycleCost = Math.max(0, effectiveCostUsd - w.pendingCostUsd)
+          const completedCycleTokens = Math.max(0, effectiveTokens - w.pendingTokens)
+          if (completedCycleCost > 0) {
+            const rawRate = completedCycleCost / effectiveDeltaPercent
+            usdPerPercent = rawRate <= MAX_SANE_USD_PER_PERCENT ? rawRate : null
+          }
+          if (tokensPerPercent === null && completedCycleTokens > 0) {
+            tokensPerPercent = Math.round(completedCycleTokens / effectiveDeltaPercent)
+          }
+        }
+      }
+
+      const estimated100PercentTokens =
+        tokensPerPercent !== null ? tokensPerPercent * 100 : null
       const estimated100PercentUsd = usdPerPercent !== null ? usdPerPercent * 100 : null
       const estimatedMonthlyUsd =
         usdPerPercent !== null && isMonthlyEligible
           ? estimateMonthlyUsd(usdPerPercent, w.windowMinutes, w.windowId, w.windowLabel)
           : null
-      const modelBreakdown = buildModelBreakdown(effectiveModels, overrides)
-      const windowCacheStats = computeAggregateCacheStats(effectiveModels, overrides)
+      const modelBreakdown = buildModelBreakdown(cumulativeModels, overrides)
+      const windowCacheStats = computeAggregateCacheStats(cumulativeModels, overrides)
 
       return {
         ...w,
@@ -1740,6 +1938,10 @@ export function buildDashboardView(
         trackedTokens: effectiveTokens,
         trackedCostUsd: effectiveCostUsd,
         trackedModels: effectiveModels,
+        cumulativeDeltaPercent,
+        cumulativeTokens,
+        cumulativeCostUsd,
+        cumulativeModels,
         isMonthlyEligible,
         resetCountdownText,
         excludedOutlierCount,
@@ -1783,13 +1985,17 @@ export function buildDashboardView(
 
       let totalTrackedCostUsd = 0
       let totalTrackedTokens = 0
+      let cycleTrackedCostUsd = 0
+      let cycleTrackedTokens = 0
       let combinedModels: Record<string, ModelTokenUsage> = {}
       let excludedOutlierCount = 0
 
       for (const w of spendSourceWindows) {
-        totalTrackedCostUsd += w.trackedCostUsd
-        totalTrackedTokens += w.trackedTokens
-        combinedModels = mergeModelUsageMaps(combinedModels, w.trackedModels)
+        totalTrackedCostUsd += w.cumulativeCostUsd
+        totalTrackedTokens += w.cumulativeTokens
+        cycleTrackedCostUsd += w.trackedCostUsd
+        cycleTrackedTokens += w.trackedTokens
+        combinedModels = mergeModelUsageMaps(combinedModels, w.cumulativeModels)
       }
       for (const w of accWindows) {
         excludedOutlierCount += w.excludedOutlierCount
@@ -1810,6 +2016,8 @@ export function buildDashboardView(
         windows: accWindows,
         totalTrackedCostUsd,
         totalTrackedTokens,
+        cycleTrackedCostUsd,
+        cycleTrackedTokens,
         primaryMonthlyUsd: primaryWin?.estimatedMonthlyUsd ?? null,
         excludedOutlierCount,
         cacheHitPercent: accCacheStats.cacheHitPercent,
@@ -1903,14 +2111,17 @@ export function buildDashboardView(
     const ratePart =
       primary.estimatedMonthlyUsd !== null
         ? ` · ~${formatUsdCompact(primary.estimatedMonthlyUsd)}/월`
-        : primary.trackedCostUsd > 0
-          ? ` · +${formatUsdCompact(primary.trackedCostUsd)}`
+        : primary.cumulativeCostUsd > 0
+          ? ` · +${formatUsdCompact(primary.cumulativeCostUsd)}`
           : ''
     const alertSuffix = degradedAlerts.length > 0 ? ' ⚠' : ''
     statusBarText = `${providerShort} ${primary.currentPercent}%${ratePart}${alertSuffix}`
     statusBarTooltip =
       `${primary.accountLabel} (${primary.windowLabel})\n` +
-      `현재 ${primary.currentPercent}% · 추적 Δ${primary.trackedDeltaPercent}% / ${formatUsd(primary.trackedCostUsd)} (${formatTokens(primary.trackedTokens)} tok)` +
+      `현재 ${primary.currentPercent}% · 누적 ${formatUsd(primary.cumulativeCostUsd)} (${formatTokens(primary.cumulativeTokens)} tok)` +
+      (primary.trackedCostUsd > 0 && primary.trackedCostUsd < primary.cumulativeCostUsd
+        ? ` · 이번 주기 ${formatUsd(primary.trackedCostUsd)}`
+        : '') +
       (primary.estimatedMonthlyUsd !== null
         ? `\n추정 한 달치 가치: 약 ${formatUsd(primary.estimatedMonthlyUsd)}/월`
         : '') +
@@ -1920,7 +2131,7 @@ export function buildDashboardView(
 
     if (degradedAlerts.length > 0 || primary.currentPercent >= 90) statusBarTone = 'danger'
     else if (primary.currentPercent >= 75) statusBarTone = 'warning'
-    else if (primary.trackedDeltaPercent > 0) statusBarTone = 'accent'
+    else if (primary.cumulativeDeltaPercent > 0) statusBarTone = 'accent'
   }
 
   return {

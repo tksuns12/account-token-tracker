@@ -1251,3 +1251,154 @@ test('worker ingests local Codex deltas without listSessions double-count and au
     main.setCodexDeltaFetcherForTests(null)
   }
 })
+
+test('preserves cumulative value, model mix, and estimated $/mo across weekly quota resets and excludes pending spend from $/1%', () => {
+  const week1 = Date.UTC(2026, 11, 3, 6, 0, 0) // 2026-W49
+  const week2 = Date.UTC(2026, 11, 7, 6, 0, 0) // 2026-W50 (after weekly reset)
+  const resets1 = week1 + 4 * 86_400_000
+  const resets2 = week2 + 7 * 86_400_000
+
+  const baseQuota: QuotaWindowSample = {
+    provider: 'antigravity',
+    accountId: 'acc-ag',
+    accountLabel: 'user@example.com',
+    planType: null,
+    isActiveAccount: true,
+    windowId: 'bucket:gemini_models_weekly',
+    windowLabel: 'Gemini Models · Weekly',
+    windowMinutes: 10080,
+    usedPercent: 10,
+    resetsAt: resets1,
+    resetDescription: null
+  }
+
+  // Baseline poll
+  let state = applySnapshot(createEmptyState(), [baseQuota], [], week1)
+
+  // Cycle 1: +20% jump for $70.00 ($3.50/1% -> ~$1,500/mo)
+  state = applySnapshot(
+    state,
+    [{ ...baseQuota, usedPercent: 30 }],
+    [],
+    week1 + 60_000,
+    300,
+    {
+      antigravity: {
+        'gemini-4-neon-xhigh': {
+          inputTokens: 1_000_000,
+          outputTokens: 1_000_000,
+          cacheWrite5mTokens: 0,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 470_000_000,
+          totalTokens: 472_000_000,
+          costUsd: 70
+        }
+      }
+    }
+  )
+
+  // Pre-reset pending spend ($5.00) before next +1% tick
+  state = applySnapshot(
+    state,
+    [{ ...baseQuota, usedPercent: 30 }],
+    [],
+    week1 + 120_000,
+    300,
+    {
+      antigravity: {
+        'gemini-4-neon-xhigh': {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheWrite5mTokens: 0,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 40_000_000,
+          totalTokens: 40_000_000,
+          costUsd: 5
+        }
+      }
+    }
+  )
+
+  // Verify pending $5 does NOT inflate $/1% ($70 / 20 = $3.50, NOT $75 / 20 = $3.75)
+  const beforeReset = buildDashboardView(state, 15, week1 + 120_000)
+  assert.equal(beforeReset.windows[0].usdPerPercent, 3.5)
+  assert.equal(Math.round(beforeReset.windows[0].estimatedMonthlyUsd ?? 0), 1500)
+  assert.equal(beforeReset.summary.totalTrackedCostUsd, 75)
+
+  // Weekly reset occurs! usedPercent drops to 0% with new resetsAt
+  state = applySnapshot(
+    state,
+    [{ ...baseQuota, usedPercent: 0, resetsAt: resets2 }],
+    [],
+    week2
+  )
+
+  const rightAfterReset = buildDashboardView(state, 15, week2)
+  // Current cycle is cleanly 0, while cumulative value, model mix, and $/mo are ALL preserved!
+  assert.equal(rightAfterReset.windows[0].trackedCostUsd, 0)
+  assert.equal(rightAfterReset.windows[0].cumulativeCostUsd, 75)
+  assert.equal(rightAfterReset.accounts[0].totalTrackedCostUsd, 75)
+  assert.equal(rightAfterReset.summary.totalTrackedCostUsd, 75)
+  assert.equal(rightAfterReset.windows[0].usdPerPercent, 3.5)
+  assert.equal(Math.round(rightAfterReset.windows[0].estimatedMonthlyUsd ?? 0), 1500)
+  assert.equal(Math.round(rightAfterReset.summary.primaryMonthlyUsd ?? 0), 1500)
+  assert.equal(rightAfterReset.accounts[0].modelBreakdown.length, 1)
+
+  // Cycle 2: +2% jump for $8.00, then $10.00 pending
+  state = applySnapshot(
+    state,
+    [{ ...baseQuota, usedPercent: 2, resetsAt: resets2 }],
+    [],
+    week2 + 60_000,
+    300,
+    {
+      antigravity: {
+        'gemini-4-neon-xhigh': {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheWrite5mTokens: 0,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 64_000_000,
+          totalTokens: 64_000_000,
+          costUsd: 8
+        }
+      }
+    }
+  )
+  state = applySnapshot(
+    state,
+    [{ ...baseQuota, usedPercent: 2, resetsAt: resets2 }],
+    [],
+    week2 + 120_000,
+    300,
+    {
+      antigravity: {
+        'gemini-4-neon-xhigh': {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheWrite5mTokens: 0,
+          cacheWrite1hTokens: 0,
+          cacheReadTokens: 80_000_000,
+          totalTokens: 80_000_000,
+          costUsd: 10
+        }
+      }
+    }
+  )
+
+  const afterCycle2 = buildDashboardView(state, 15, week2 + 120_000)
+  // Cumulative: $70 (W49) + $5 (archived pending) + $8 (W50) + $10 (current pending) = $93
+  assert.equal(afterCycle2.summary.totalTrackedCostUsd, 93)
+  // Current cycle spend: $8 + $10 = $18
+  assert.equal(afterCycle2.windows[0].trackedCostUsd, 18)
+  // Rolling $/1%: blends W50 ($8 / 2%) with W49 ($70 / 20%) since 2% < 10% -> $78 / 22 = $3.5455 (pending $10 excluded!)
+  assert.equal(Number((afterCycle2.windows[0].usdPerPercent ?? 0).toFixed(4)), 3.5455)
+
+  // Partial ledger coverage (e.g. ledger ring buffer dropped older entries): permanent periodStats is NOT truncated
+  const agedState = {
+    ...state,
+    ledger: state.ledger.slice(0, 1) // Only W50 jump remains in ledger; W49 aged out
+  }
+  const agedView = buildDashboardView(agedState, 15, week2 + 120_000)
+  assert.equal(agedView.summary.totalTrackedCostUsd, 93)
+})

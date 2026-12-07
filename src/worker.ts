@@ -159,7 +159,9 @@ export function toPanelPayload(view: DashboardView): Record<string, never> {
   const compactWindows = view.windows.map((w) => ({
     ...w,
     trackedModels: {},
-    pendingModels: {}
+    pendingModels: {},
+    archivedPendingModels: {},
+    cumulativeModels: {}
   }))
 
   const compactAccounts = view.accounts.map((acc) => ({
@@ -167,7 +169,9 @@ export function toPanelPayload(view: DashboardView): Record<string, never> {
     windows: acc.windows.map((w) => ({
       ...w,
       trackedModels: {},
-      pendingModels: {}
+      pendingModels: {},
+      archivedPendingModels: {},
+      cumulativeModels: {}
     }))
   }))
 
