@@ -1000,7 +1000,7 @@
 
       <footer class="footer">
         <span>모델 단가 · 경고 기준은 플러그인 설정에서 변경</span>
-        <span class="mono">v0.4.3</span>
+        <span class="mono">v0.4.4</span>
       </footer>
     `
   }

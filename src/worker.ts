@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
@@ -257,12 +259,342 @@ export function setCodexDeltaFetcherForTests(fetcher: LocalCodexDeltaFetcher | n
   customCodexDeltaFetcher = fetcher
 }
 
+export interface OrcaCliInvocation {
+  command: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  windowsVerbatimArguments?: boolean
+}
+
+export interface ResolveOrcaCliOptions {
+  platform?: NodeJS.Platform
+  execPath?: string
+  resourcesPath?: string
+  env?: NodeJS.ProcessEnv
+  existsSync?: (filePath: string) => boolean
+}
+
+function getEnvCaseInsensitive(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name]
+  const upper = name.toUpperCase()
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toUpperCase() === upper) return value
+  }
+  return undefined
+}
+
+function deleteEnvKeysCaseInsensitive(env: NodeJS.ProcessEnv, names: string[]): void {
+  const targets = new Set(names.map((name) => name.toUpperCase()))
+  for (const key of Object.keys(env)) {
+    if (targets.has(key.toUpperCase())) {
+      delete env[key]
+    }
+  }
+}
+
+function buildDirectJsEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  deleteEnvKeysCaseInsensitive(env, [
+    'ELECTRON_RUN_AS_NODE',
+    'NODE_OPTIONS',
+    'NODE_REPL_EXTERNAL_MODULE',
+    'BUN_OPTIONS'
+  ])
+  env.ELECTRON_RUN_AS_NODE = '1'
+  return env
+}
+
+function buildLauncherEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv }
+  deleteEnvKeysCaseInsensitive(env, [
+    'ELECTRON_RUN_AS_NODE',
+    'NODE_OPTIONS',
+    'NODE_REPL_EXTERNAL_MODULE',
+    'BUN_BE_BUN',
+    'BUN_OPTIONS'
+  ])
+  return env
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (arg.length > 0 && /^[A-Za-z0-9_./:\\-]+$/.test(arg)) return arg
+  return `"${arg.replace(/"/g, '""')}"`
+}
+
+function buildWindowsCmdInvocation(
+  scriptPath: string,
+  args: string[],
+  baseEnv: NodeJS.ProcessEnv
+): OrcaCliInvocation {
+  const comSpec = getEnvCaseInsensitive(baseEnv, 'ComSpec')?.trim() || 'cmd.exe'
+  const cmdLine = [scriptPath, ...args].map(quoteWindowsCmdArg).join(' ')
+  return {
+    command: comSpec,
+    args: ['/d', '/s', '/c', `"${cmdLine}"`],
+    env: buildLauncherEnv(baseEnv),
+    windowsVerbatimArguments: true
+  }
+}
+
+function collectAncestorDirs(
+  startDir: string,
+  pathMod: typeof path.posix | typeof path.win32,
+  maxDepth: number
+): string[] {
+  const dirs: string[] = []
+  let current = startDir
+  for (let depth = 0; depth <= maxDepth; depth++) {
+    if (!current) break
+    dirs.push(current)
+    const parent = pathMod.dirname(current)
+    if (!parent || parent === current) break
+    current = parent
+  }
+  return dirs
+}
+
+function getWindowsInstallDirs(
+  env: NodeJS.ProcessEnv,
+  pathMod: typeof path.win32
+): string[] {
+  const dirs: string[] = []
+  const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA')?.trim()
+  if (localAppData) {
+    dirs.push(
+      pathMod.join(localAppData, 'Programs', 'orca'),
+      pathMod.join(localAppData, 'Programs', 'Orca'),
+      pathMod.join(localAppData, 'Programs', 'Orca Dev')
+    )
+  }
+  const programFiles = getEnvCaseInsensitive(env, 'ProgramFiles')?.trim()
+  if (programFiles) {
+    dirs.push(pathMod.join(programFiles, 'Orca'), pathMod.join(programFiles, 'orca'))
+  }
+  return dirs
+}
+
+/**
+ * Resolves how to invoke the Orca CLI safely across Windows, macOS, and Linux.
+ *
+ * Orca's plugin worker runs with `ELECTRON_RUN_AS_NODE=1` and a restricted env that omits
+ * `ORCA_CLI_COMMAND`. On Windows, calling `execFile('orca', ...)` resolves to `orca.exe`
+ * (the Electron binary) instead of `orca.cmd`; with `ELECTRON_RUN_AS_NODE=1` inherited,
+ * Electron treats `'account'` as a Node.js module path (`Cannot find module '...\orca\account'`).
+ *
+ * Prefer running Orca's unpacked `out/cli/index.js` directly via `process.execPath`
+ * (matching Orca's own launcher scripts without requiring `PATH` or `cmd.exe`), then fall back
+ * to packaged launcher scripts (`orca.cmd` / `bin/orca`) with `ELECTRON_RUN_AS_NODE` cleared.
+ */
+export function resolveOrcaCliInvocation(
+  args: string[],
+  opts: ResolveOrcaCliOptions = {}
+): OrcaCliInvocation {
+  const platform = opts.platform ?? process.platform
+  const isWin = platform === 'win32'
+  const pathMod = isWin ? path.win32 : path.posix
+  const baseEnv = opts.env ?? process.env
+  const execPath = opts.execPath ?? process.execPath
+  const defaultResourcesPath =
+    typeof (process as NodeJS.Process & { resourcesPath?: unknown }).resourcesPath === 'string'
+      ? (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+      : undefined
+  const resourcesPath =
+    opts.resourcesPath !== undefined
+      ? opts.resourcesPath
+      : opts.platform === undefined && opts.execPath === undefined
+        ? defaultResourcesPath
+        : undefined
+  const existsSync = opts.existsSync ?? fs.existsSync
+  const extraSearchDirs: string[] = []
+
+  // 1. Respect explicit ORCA_CLI_COMMAND override when present
+  const rawOverride = getEnvCaseInsensitive(baseEnv, 'ORCA_CLI_COMMAND')?.trim()
+  if (rawOverride) {
+    if (/\.(?:[cm]?js)$/i.test(rawOverride) && execPath) {
+      return {
+        command: execPath,
+        args: [rawOverride, ...args],
+        env: buildDirectJsEnv(baseEnv)
+      }
+    }
+    if (isWin) {
+      if (/\.(?:cmd|bat)$/i.test(rawOverride)) {
+        return buildWindowsCmdInvocation(rawOverride, args, baseEnv)
+      }
+      // Guard against bare `orca` or `...\orca.exe` on Windows (Electron GUI binary)
+      if (/^orca(?:\.exe)?$/i.test(pathMod.basename(rawOverride))) {
+        const overrideDir = pathMod.dirname(rawOverride)
+        if (overrideDir && overrideDir !== '.') {
+          extraSearchDirs.push(overrideDir)
+        }
+      } else {
+        return {
+          command: rawOverride,
+          args: [...args],
+          env: buildLauncherEnv(baseEnv)
+        }
+      }
+    } else {
+      return {
+        command: rawOverride,
+        args: [...args],
+        env: buildLauncherEnv(baseEnv)
+      }
+    }
+  }
+
+  // Build search roots from execPath (and any guarded Windows orca.exe override)
+  const searchDirs: string[] = []
+  const seenSearchDirs = new Set<string>()
+  const addSearchDir = (dir: string | undefined) => {
+    if (!dir) return
+    if (seenSearchDirs.has(dir)) return
+    seenSearchDirs.add(dir)
+    searchDirs.push(dir)
+  }
+
+  for (const dir of extraSearchDirs) {
+    for (const anc of collectAncestorDirs(dir, pathMod, 2)) addSearchDir(anc)
+  }
+  if (execPath) {
+    const execDir = pathMod.dirname(execPath)
+    for (const anc of collectAncestorDirs(execDir, pathMod, 4)) addSearchDir(anc)
+  }
+
+  // 2. Direct invocation of packaged out/cli/index.js via execPath (works on all platforms)
+  if (execPath) {
+    const jsCandidates: string[] = []
+    const seenJs = new Set<string>()
+    const addJsCandidate = (candidate: string) => {
+      if (seenJs.has(candidate)) return
+      seenJs.add(candidate)
+      jsCandidates.push(candidate)
+    }
+
+    if (resourcesPath) {
+      addJsCandidate(pathMod.join(resourcesPath, 'app.asar.unpacked', 'out', 'cli', 'index.js'))
+      addJsCandidate(pathMod.join(resourcesPath, 'out', 'cli', 'index.js'))
+    }
+
+    for (const dir of searchDirs) {
+      const isFsRoot = pathMod.dirname(dir) === dir
+      addJsCandidate(pathMod.join(dir, 'resources', 'app.asar.unpacked', 'out', 'cli', 'index.js'))
+      if (!isWin) {
+        addJsCandidate(
+          pathMod.join(dir, 'Resources', 'app.asar.unpacked', 'out', 'cli', 'index.js')
+        )
+      }
+      addJsCandidate(pathMod.join(dir, 'app.asar.unpacked', 'out', 'cli', 'index.js'))
+      if (!isFsRoot) {
+        addJsCandidate(pathMod.join(dir, 'resources', 'out', 'cli', 'index.js'))
+        if (!isWin) {
+          addJsCandidate(pathMod.join(dir, 'Resources', 'out', 'cli', 'index.js'))
+        }
+        addJsCandidate(pathMod.join(dir, 'out', 'cli', 'index.js'))
+      }
+    }
+
+    if (isWin) {
+      for (const installDir of getWindowsInstallDirs(baseEnv, path.win32)) {
+        addJsCandidate(
+          path.win32.join(installDir, 'resources', 'app.asar.unpacked', 'out', 'cli', 'index.js')
+        )
+        addJsCandidate(path.win32.join(installDir, 'resources', 'out', 'cli', 'index.js'))
+      }
+    }
+
+    for (const cliEntryPath of jsCandidates) {
+      if (existsSync(cliEntryPath)) {
+        return {
+          command: execPath,
+          args: [cliEntryPath, ...args],
+          env: buildDirectJsEnv(baseEnv)
+        }
+      }
+    }
+  }
+
+  // 3. Packaged launcher script fallback (with ELECTRON_RUN_AS_NODE cleared)
+  const launcherCandidates: string[] = []
+  const seenLaunchers = new Set<string>()
+  const addLauncher = (candidate: string) => {
+    if (seenLaunchers.has(candidate)) return
+    seenLaunchers.add(candidate)
+    launcherCandidates.push(candidate)
+  }
+
+  const userDataPath = getEnvCaseInsensitive(baseEnv, 'ORCA_USER_DATA_PATH')?.trim()
+
+  if (isWin) {
+    if (resourcesPath) {
+      addLauncher(path.win32.join(resourcesPath, 'bin', 'orca.cmd'))
+    }
+    for (const dir of searchDirs) {
+      addLauncher(path.win32.join(dir, 'resources', 'bin', 'orca.cmd'))
+      addLauncher(path.win32.join(dir, 'bin', 'orca.cmd'))
+    }
+    if (userDataPath) {
+      addLauncher(path.win32.join(userDataPath, 'cli', 'bin', 'orca.cmd'))
+      addLauncher(path.win32.join(userDataPath, 'cli', 'bin', 'orca-dev.cmd'))
+    }
+    for (const installDir of getWindowsInstallDirs(baseEnv, path.win32)) {
+      addLauncher(path.win32.join(installDir, 'resources', 'bin', 'orca.cmd'))
+      addLauncher(path.win32.join(installDir, 'bin', 'orca.cmd'))
+    }
+
+    for (const launcher of launcherCandidates) {
+      if (existsSync(launcher)) {
+        return buildWindowsCmdInvocation(launcher, args, baseEnv)
+      }
+    }
+
+    // 4. Windows PATH fallback: always target `orca.cmd` via cmd.exe, never bare `orca` (`orca.exe`)
+    return buildWindowsCmdInvocation('orca.cmd', args, baseEnv)
+  }
+
+  if (resourcesPath) {
+    addLauncher(path.posix.join(resourcesPath, 'bin', 'orca'))
+  }
+  for (const dir of searchDirs) {
+    addLauncher(path.posix.join(dir, 'Resources', 'bin', 'orca'))
+    addLauncher(path.posix.join(dir, 'resources', 'bin', 'orca'))
+    addLauncher(path.posix.join(dir, 'bin', 'orca'))
+  }
+  if (userDataPath) {
+    addLauncher(path.posix.join(userDataPath, 'cli', 'bin', 'orca'))
+    addLauncher(path.posix.join(userDataPath, 'cli', 'bin', 'orca-dev'))
+  }
+  if (platform === 'darwin') {
+    addLauncher('/Applications/Orca.app/Contents/Resources/bin/orca')
+  }
+
+  for (const launcher of launcherCandidates) {
+    if (existsSync(launcher)) {
+      return {
+        command: launcher,
+        args: [...args],
+        env: buildLauncherEnv(baseEnv)
+      }
+    }
+  }
+
+  // 4. POSIX PATH fallback
+  return {
+    command: 'orca',
+    args: [...args],
+    env: buildLauncherEnv(baseEnv)
+  }
+}
+
 async function fetchAccountQuotasFromCli(): Promise<QuotaWindowSample[]> {
   if (customFetcher) return customFetcher()
-  const bin = process.env.ORCA_CLI_COMMAND || 'orca'
-  const { stdout } = await execFileAsync(bin, ['account', 'list', '--json'], {
+  const invocation = resolveOrcaCliInvocation(['account', 'list', '--json'])
+  const { stdout } = await execFileAsync(invocation.command, invocation.args, {
     timeout: 15_000,
-    maxBuffer: 4 * 1024 * 1024
+    maxBuffer: 4 * 1024 * 1024,
+    env: invocation.env,
+    windowsHide: true,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
   })
   const parsed: unknown = JSON.parse(stdout)
   return parseAccountListResponse(parsed)

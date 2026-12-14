@@ -1402,3 +1402,121 @@ test('preserves cumulative value, model mix, and estimated $/mo across weekly qu
   const agedView = buildDashboardView(agedState, 15, week2 + 120_000)
   assert.equal(agedView.summary.totalTrackedCostUsd, 93)
 })
+
+test('resolveOrcaCliInvocation prefers unpacked out/cli/index.js on Windows and macOS and safely handles .cmd fallbacks', () => {
+  // 1. Windows packaged Electron worker (exact scenario behind `Cannot find module ...\orca\account`)
+  const winCliEntry =
+    'C:\\Users\\Administrator\\AppData\\Local\\Programs\\orca\\resources\\app.asar.unpacked\\out\\cli\\index.js'
+  const winDirect = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'win32',
+    execPath: 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\orca\\orca.exe',
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      ORCA_USER_DATA_PATH: 'C:\\Users\\Administrator\\AppData\\Roaming\\orca',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe'
+    },
+    existsSync: (p) => p === winCliEntry
+  })
+  assert.equal(
+    winDirect.command,
+    'C:\\Users\\Administrator\\AppData\\Local\\Programs\\orca\\orca.exe'
+  )
+  assert.deepEqual(winDirect.args, [winCliEntry, 'account', 'list', '--json'])
+  assert.equal(winDirect.env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(winDirect.env.NODE_OPTIONS, undefined)
+  assert.equal(
+    winDirect.env.ORCA_USER_DATA_PATH,
+    'C:\\Users\\Administrator\\AppData\\Roaming\\orca'
+  )
+  assert.equal(winDirect.windowsVerbatimArguments, undefined)
+
+  // 2. Windows packaged launcher fallback with spaces in path clears ELECTRON_RUN_AS_NODE and uses cmd.exe
+  const winCmdWithSpaces = 'C:\\Program Files\\Orca\\resources\\bin\\orca.cmd'
+  const winLauncher = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\Orca\\orca.exe',
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe'
+    },
+    existsSync: (p) => p === winCmdWithSpaces
+  })
+  assert.equal(winLauncher.command, 'C:\\Windows\\System32\\cmd.exe')
+  assert.deepEqual(winLauncher.args, [
+    '/d',
+    '/s',
+    '/c',
+    '""C:\\Program Files\\Orca\\resources\\bin\\orca.cmd" account list --json"'
+  ])
+  assert.equal(winLauncher.windowsVerbatimArguments, true)
+  assert.equal(winLauncher.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  // 3. Windows PATH fallback targets `orca.cmd`, never bare `orca` (`orca.exe`)
+  const winPathFallback = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      COMSPEC: 'C:\\Windows\\System32\\cmd.exe'
+    },
+    existsSync: () => false
+  })
+  assert.equal(winPathFallback.command, 'C:\\Windows\\System32\\cmd.exe')
+  assert.deepEqual(winPathFallback.args, ['/d', '/s', '/c', '"orca.cmd account list --json"'])
+  assert.equal(winPathFallback.windowsVerbatimArguments, true)
+  assert.equal(winPathFallback.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  // 4. Windows guard against explicit ORCA_CLI_COMMAND pointing at `orca.exe`
+  const winGuardedOverride = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'win32',
+    execPath: 'C:\\Program Files\\nodejs\\node.exe',
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      ORCA_CLI_COMMAND: 'C:\\Users\\Administrator\\AppData\\Local\\Programs\\orca\\orca.exe'
+    },
+    existsSync: (p) => p === winCliEntry
+  })
+  assert.equal(winGuardedOverride.command, 'C:\\Program Files\\nodejs\\node.exe')
+  assert.deepEqual(winGuardedOverride.args, [winCliEntry, 'account', 'list', '--json'])
+  assert.equal(winGuardedOverride.env.ELECTRON_RUN_AS_NODE, '1')
+
+  // 5. macOS Orca Agents helper resolves 4 levels up to Contents/Resources/app.asar.unpacked/out/cli/index.js
+  const macCliEntry = '/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/cli/index.js'
+  const macHelper = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'darwin',
+    execPath: '/Applications/Orca.app/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents',
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+    existsSync: (p) => p === macCliEntry
+  })
+  assert.equal(
+    macHelper.command,
+    '/Applications/Orca.app/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents'
+  )
+  assert.deepEqual(macHelper.args, [macCliEntry, 'account', 'list', '--json'])
+  assert.equal(macHelper.env.ELECTRON_RUN_AS_NODE, '1')
+
+  // 6. POSIX explicit ORCA_CLI_COMMAND and PATH fallback strip ELECTRON_RUN_AS_NODE
+  const posixOverride = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'linux',
+    execPath: '/usr/bin/node',
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      ORCA_CLI_COMMAND: '/home/dev/.local/bin/orca'
+    },
+    existsSync: () => false
+  })
+  assert.equal(posixOverride.command, '/home/dev/.local/bin/orca')
+  assert.deepEqual(posixOverride.args, ['account', 'list', '--json'])
+  assert.equal(posixOverride.env.ELECTRON_RUN_AS_NODE, undefined)
+
+  const posixFallback = main.resolveOrcaCliInvocation(['account', 'list', '--json'], {
+    platform: 'linux',
+    execPath: '/usr/bin/node',
+    env: { ELECTRON_RUN_AS_NODE: '1' },
+    existsSync: () => false
+  })
+  assert.equal(posixFallback.command, 'orca')
+  assert.deepEqual(posixFallback.args, ['account', 'list', '--json'])
+  assert.equal(posixFallback.env.ELECTRON_RUN_AS_NODE, undefined)
+})
